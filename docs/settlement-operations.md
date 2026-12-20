@@ -957,6 +957,14 @@ It answers two separate questions (integration decision on pxe-bridge#88):
   `enclave_attestation_refused`, `node_readiness_unknown`, `node_not_ready`,
   `journal_unwritable`, `attestation_unconfigured`, `corridor_unconfigured`,
   `network_identity_unknown`.
+- `warnings` (since 0.4.5): **never affect `ready` or admission**.
+  `oxide_gitsha_drift` (the manifest `gitSha` or the profile's
+  `expectedGitSha` is not the pinned one) and `oxide_manifest_url_drift` (the
+  profile names another allowlisted manifest location). Each drifted field is
+  in `oxide.pins.manifest.provenanceDrift` as `{source, field, pinned, live}`
+  (`source`/`field` are the labels of xochimilco's
+  `xochi_oxide_manifest_pin_match`). Empty when nothing drifted or the pins
+  are not known. See docs/operations.md "Security pins and provenance drift".
 - `admission.freshSend` / `admission.reasons`: **capacity for one more new
   order**. `freshSend` is `ready` and no capacity reason. Reasons:
   `private_balance_unknown`, `journal_unreadable`,
@@ -1045,8 +1053,11 @@ Admission for one fresh send of `X` (`OxideReadiness.admit`):
   `X > 5,166 DAI` (`amount_over_note_max`), or
   `X > caps.maxPerTx` (`amount_over_per_tx_cap`; default 1,000 DAI).
 - **Refused (permanent), the deployment is not the pinned one** (OX-6,
-  xochi#744): the manifest or profile moved (`oxide_pin_mismatch`), L1 is not
-  the pinned chain/registry/portal (`enclave_refused:l1_not_pinned`), or the
+  xochi#744): the manifest or profile moved a security field, or the profile
+  names a manifest off the allowlist (`oxide_pin_mismatch`; `gitSha`,
+  `expectedGitSha` and an allowlisted `manifestUrl` only warn since 0.4.5), L1
+  is not the pinned chain/registry/portal or portal code
+  (`enclave_refused:l1_not_pinned`), or the
   enclave's PCR0 is not the pinned image hashing to `TeeRegistry.PCR0_HASH()`
   (`enclave_refused:pcr0_not_pinned` / `enclave_refused:pcr0_hash_mismatch`).
   The refusal names are the sender's own preflight strings, so one condition
@@ -1095,7 +1106,7 @@ Every `aztec_createNote` names `sendMode`: `"spending_limit"` (design A) or `"ox
 - **Mined proof:** successful Oxide observations carry the committed randomness as `partialNoteRandomness` and `payoutNoteHashIndex`, the index in `effects.noteHashes` of its unique note hash. A finalized revert carries the same randomness and a null index only when effects are available and the committed note is absent at every index. A present or duplicated note, malformed effects, or unavailable effects answers `unknown` / `payout_note_hash_unresolved`. Unavailable effects are not recorded, so a later read retries. Spending-limit observations carry none of the Oxide-only fields.
 - **Legacy attempts:** an Oxide transaction admitted without `payoutNoteCommitment` cannot prove non-payment. Consumers MUST keep its revert held. No post-mining randomness can replace the missing prepared commitment.
 - Oxide `prepared` holds use the v2 vocabulary (`cap_window_full`, `preflight_refused` surface as `interrupted`). The request deadline closes the Oxide gate as it does the spending-limit one.
-- **Oxide `not_submitted` reasons and their class (OX-6).** Permanent (`retryable: false`): `cap:amount_over_per_tx_cap`, `cap:amount_over_note_max` (the token's 5,166 DAI note ceiling), `cap:amount_not_positive`, `recipient_not_allowlisted`, `amount_invalid`, `amount_over_per_tx_cap`, `oxide_pin_mismatch` (manifest or profile moved, xochi#744), `enclave_refused:pcr0_not_pinned` / `enclave_refused:pcr0_hash_mismatch` (the fleet's PCR0 is not the pinned image or does not hash to `TeeRegistry.PCR0_HASH()`, checked before anything is sealed), `enclave_refused:l1_not_pinned`, `token_operation_unexpected`, `validity_bound_passed`, `expired_after_allow`, `expiration_before_valid_until`, `expiration_outside_window`. Transient (`retryable: true`): `cap:daily_cap_exhausted` (the rolling 24h window, rebuilt from the journal on restart), every `/ready` capacity and non-structural health reason (`not_ready`), `inputs_pending`, `fee_runway_low`, `fee_runway_unknown`, `oxide_pin_unverified`, `enclave_refused:portal_frozen`, `enclave_refused:attestation_invalid`, `<step>_failed`, `response_deadline`. A held `prepared` attempt (`interrupted`, `may_broadcast_denied`, `may_broadcast_unknown`) is retried with its exact bytes; a marked attempt is only ever observed, never resent.
+- **Oxide `not_submitted` reasons and their class (OX-6).** Permanent (`retryable: false`): `cap:amount_over_per_tx_cap`, `cap:amount_over_note_max` (the token's 5,166 DAI note ceiling), `cap:amount_not_positive`, `recipient_not_allowlisted`, `amount_invalid`, `amount_over_per_tx_cap`, `oxide_pin_mismatch` (manifest or profile moved a security field, xochi#744; provenance drift only warns), `enclave_refused:pcr0_not_pinned` / `enclave_refused:pcr0_hash_mismatch` (the fleet's PCR0 is not the pinned image or does not hash to `TeeRegistry.PCR0_HASH()`, checked before anything is sealed), `enclave_refused:l1_not_pinned`, `token_operation_unexpected`, `validity_bound_passed`, `expired_after_allow`, `expiration_before_valid_until`, `expiration_outside_window`. Transient (`retryable: true`): `cap:daily_cap_exhausted` (the rolling 24h window, rebuilt from the journal on restart), every `/ready` capacity and non-structural health reason (`not_ready`), `inputs_pending`, `fee_runway_low`, `fee_runway_unknown`, `oxide_pin_unverified`, `enclave_refused:portal_frozen`, `enclave_refused:attestation_invalid`, `<step>_failed`, `response_deadline`. A held `prepared` attempt (`interrupted`, `may_broadcast_denied`, `may_broadcast_unknown`) is retried with its exact bytes; a marked attempt is only ever observed, never resent.
 - **Interrupted-send recovery** is exercised across a real process kill in `tests/oxide-crash-recovery.test.ts` (SIGKILL while awaiting the allow, after the mark before the send, after the send before the receipt; the restart resends the journaled bytes once, holds `submitted_unknown`, or observes the mined transfer, and never builds a second transfer).
 - Vectors: `docs/vectors/settlement-v2.json` `oxide` (fingerprint, order-fingerprint meta, payout proof, refusals).
 - **Deploy order:** for the commitment cutover, deploy pxe-bridge 0.4.3 before the matching Riddler. An older Riddler ignores the additive prepared field and continues to hold Oxide reverts. The new Riddler refuses Oxide admission when the field is absent, so rolling the bridge back cannot move source funds. Separately, 0.4.0 refuses every createNote without `sendMode`; deploy Riddler#1438 first for that older cutover, or hold intake while deploying both.

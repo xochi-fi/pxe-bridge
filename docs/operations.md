@@ -563,8 +563,8 @@ before every fresh attempt and every resend (a fresh attempt is refused
 `not_submitted`, a held attempt stays `prepared`), the enclave is connected on
 first sign, and `/ready` reports it. The refusal's class follows what was
 found (xochi#748 OX-6): a deployment that is no longer the pinned one --
-manifest or profile moved (`oxide_pin_mismatch`), L1 not the pinned
-chain/registry/portal (`enclave_refused:l1_not_pinned`), the fleet's PCR0
+manifest or profile moved a security field (`oxide_pin_mismatch`), L1 not the
+pinned chain/registry/portal or portal code (`enclave_refused:l1_not_pinned`), the fleet's PCR0
 not the pinned image or not hashing to `TeeRegistry.PCR0_HASH()`
 (`enclave_refused:pcr0_not_pinned` / `pcr0_hash_mismatch`) -- is PERMANENT:
 nothing this process retries clears it, an operator re-pins after review and
@@ -573,6 +573,52 @@ ships a new release, and Riddler refunds the order. An unread pin
 does not verify are transient. The same split applies at admission
 (`OxideReadiness.admit`, docs/settlement-operations.md "Oxide readiness"). `/ready` reports `initializing` until the
 sender is built.
+
+**Security pins and provenance drift (v0.4.5, Orca item 541).** OX-6 is
+reversed for two fields on the owner's decision (policy A). Upstream republishes
+the Oxide manifest about weekly with a new `gitSha` (and moved it to
+`cdn.zk.money` at profile 0.27.0) without changing anything a send depends on,
+and an exact `gitSha`/`manifestUrl` pin blocked mainnet Oxide sends from
+2026-11-11. Since 0.4.5:
+
+- **Security fields refuse** (`oxide_pin_mismatch`, permanent): manifest
+  `chainId`, `rollupVersion`, `teeRegistry`, `certManager`, `pcr0`,
+  `enclaveUrl`, the DAI bridge entry (`token`, `underlying`, `portal`,
+  `portalCodeHash`, `l2Token`, `l2TokenImmutables.*`), and the profile's
+  `shared.l1ChainId`, `shared.rollupVersion`, `oxide.portal` and
+  `assets[DAI].portal`. The portal's `extcodehash` is also read on L1 and
+  must equal the pinned `portalCodeHash` (`enclave_refused:l1_not_pinned`).
+- **Provenance fields warn**: the manifest `gitSha`, the profile's
+  `oxide.expectedGitSha` / `assets[DAI].expectedGitSha`, and `oxide.manifestUrl`
+  when it differs from the pinned URL. `/ready` stays 200 with
+  `warnings: ["oxide_gitsha_drift"]` and/or `["oxide_manifest_url_drift"]`,
+  `oxide.pins.manifest.provenanceDrift` lists each `{source, field, pinned, live}`,
+  and the bridge logs `[oxide] Provenance drift (warning, not refusing; ...)`
+  at most once per 5-minute pin check.
+- **The manifest is read from the profile's `oxide.manifestUrl`**, which must
+  be https on `cdn.zk.money` or `v6-prod.oxide.zk.money` (default port, no
+  credentials). Any other location is `oxide_pin_mismatch` and is never fetched.
+- **Provenance never blocks.** A `gitSha` or `expectedGitSha` of any form
+  (short, odd, missing) is drift, never `oxide_pins_unknown`. `manifestUrl` is
+  compared normalized (`new URL().href`: host case and `:443` are not drift).
+  Reported values are capped at 256 characters with control characters
+  replaced.
+- **Reads:** profile then manifest, under ONE 8-second deadline
+  (`PIN_CHECK_DEADLINE_MS`, under the 20-second readiness deadline), so a
+  hung host is `oxide_pins_unknown`, not `readiness_observation_failed`.
+  Every read uses `redirect: "error"`: a 3xx, even within an allowlisted
+  origin, is never followed and is `oxide_pins_unknown`.
+
+**Oxide journal identity is frozen.** The send journal's `identity_deployment`
+is `OXIDE_JOURNAL_DEPLOYMENT` (`dep-v6:3d8e29dc359023012a91d75538ed757dc9add937`,
+what 0.4.0-0.4.4 wrote), independent of the pinned `gitSha`. Before 0.4.5 a
+re-pin changed it and opened the existing journal disabled (`account_mismatch`
+-> `journal_unwritable`). No migration: 0.4.3, 0.4.4 and 0.4.5 open the same
+file. A re-pin that changes only PCR0 therefore no longer rotates the
+journal either: the journal records OXDAI sends from one account of one
+token, and enclave trust is checked before every seal, not by the journal. A
+new `l2Token` still rotates it (the identity binds the token), so that re-pin
+needs a journal decision.
 
 **Oxide journal schema 2.** Each row holds the operation's v2 terms
 (`sendMode: "oxide"`) and their v2 request fingerprint. A phase-1 (schema 1)

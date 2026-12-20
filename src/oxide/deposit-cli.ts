@@ -24,7 +24,7 @@ import {
 } from "./deposit.js";
 import { viemOxideDepositChain } from "./deposit-viem.js";
 import { OxideJournal } from "./journal.js";
-import { OXIDE_V6_MAINNET } from "./pins.js";
+import { OXIDE_JOURNAL_DEPLOYMENT, OXIDE_V6_MAINNET } from "./pins.js";
 
 const USAGE = `usage:
   npm run oxide-deposit -- prepare --amount-dai <decimal> --salt-fd <fd>
@@ -196,7 +196,8 @@ async function main(): Promise<void> {
   const sendJournalIdentity = {
     account: OXIDE_DEPOSIT_SENDER,
     token: OXIDE_V6_MAINNET.bridge.l2Token,
-    deployment: `${OXIDE_V6_MAINNET.deploymentId}:${OXIDE_V6_MAINNET.gitSha}`,
+    // The send journal's frozen identity, shared with createOxideSender.
+    deployment: OXIDE_JOURNAL_DEPLOYMENT,
   };
   const sendJournal = OxideJournal.open(sendJournalPath, {
     identity: sendJournalIdentity,

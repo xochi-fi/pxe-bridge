@@ -7,7 +7,7 @@ import type { OxideAllowlist } from "./allowlist.js";
 import { capsFromEnv, type OxideCapsConfig } from "./caps.js";
 import { assertL1Pinned, viemL1Reader, type OxideL1Reader } from "./enclave.js";
 import { OxideJournal } from "./journal.js";
-import { OxidePinChecker, OXIDE_V6_MAINNET } from "./pins.js";
+import { OXIDE_JOURNAL_DEPLOYMENT, OxidePinChecker, OXIDE_V6_MAINNET } from "./pins.js";
 import { loadOxideTokenArtifact, PxeOxideBackend, registerOxideToken } from "./backend.js";
 import { OxideReadiness } from "./readiness.js";
 import { OxideSender } from "./sender.js";
@@ -90,7 +90,8 @@ export async function createOxideSender(config: OxideSenderConfig): Promise<Oxid
     identity: {
       account: backend.account,
       token: OXIDE_V6_MAINNET.bridge.l2Token,
-      deployment: `${OXIDE_V6_MAINNET.deploymentId}:${OXIDE_V6_MAINNET.gitSha}`,
+      // Frozen: never the current gitSha, which re-pins move (see the constant).
+      deployment: OXIDE_JOURNAL_DEPLOYMENT,
     },
   });
   const caps = config.caps ?? capsFromEnv(process.env);

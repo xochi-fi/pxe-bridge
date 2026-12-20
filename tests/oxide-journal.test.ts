@@ -3,8 +3,9 @@ import { describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { JournalLockedError } from "../src/journal.js";
 import { OxideJournal } from "../src/oxide/journal.js";
+import { OXIDE_JOURNAL_DEPLOYMENT, OXIDE_V6_MAINNET } from "../src/oxide/pins.js";
 import { fingerprintTerms } from "../src/settlement.js";
-import { CAPS, evidenceFor, RECIPIENT, request, tempJournalPath } from "./oxide-fixtures.js";
+import { CAPS, evidenceFor, RECIPIENT, request, SENDER, tempJournalPath } from "./oxide-fixtures.js";
 
 const { terms } = request();
 const tx = (n: number) => ({
@@ -130,6 +131,39 @@ describe("OxideJournal", () => {
     OxideJournal.open(path, { allowCreate: true, identity }).close();
     const refused = OxideJournal.open(path, { identity: { ...identity, account: "0x03" } });
     expect(refused.health()).toMatchObject({ writable: false, reason: "account_mismatch" });
+  });
+
+  // Orca item 541: v0.4.0-v0.4.4 opened the journal with `dep-v6:<pinned gitSha>`,
+  // so any re-pin of gitSha opened the mainnet journal disabled. The identity
+  // is now a frozen constant, and a journal created under the 0.4.3 identity
+  // must open writable under this build, with no migration (rollback-safe).
+  it("opens a journal created under the 0.4.3 identity writable, without rewriting its meta", () => {
+    const path = tempJournalPath();
+    const v043 = {
+      account: SENDER,
+      token: OXIDE_V6_MAINNET.bridge.l2Token,
+      // Literal on purpose: what v0.4.3 wrote, not whatever the constant says.
+      deployment: "dep-v6:3d8e29dc359023012a91d75538ed757dc9add937",
+    };
+    const created = OxideJournal.open(path, { allowCreate: true, identity: v043 });
+    created.claim("op-043", terms);
+    created.close();
+    expect(OXIDE_JOURNAL_DEPLOYMENT).toBe(v043.deployment);
+    const reopened = OxideJournal.open(path, {
+      identity: { account: SENDER, token: OXIDE_V6_MAINNET.bridge.l2Token, deployment: OXIDE_JOURNAL_DEPLOYMENT },
+    });
+    expect(reopened.health()).toMatchObject({ writable: true });
+    expect(reopened.claim("op-043", terms).kind).toBe("existing");
+    reopened.close();
+    const db = new Database(path, { readonly: true });
+    const meta = db
+      .prepare("SELECT key, value FROM meta WHERE key IN ('schema_version', 'identity_deployment') ORDER BY key")
+      .all();
+    db.close();
+    expect(meta).toEqual([
+      { key: "identity_deployment", value: v043.deployment },
+      { key: "schema_version", value: "2" },
+    ]);
   });
 
   // pxe-bridge#84: the row is keyed by the v2 request fingerprint, 1:1.

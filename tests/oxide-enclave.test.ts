@@ -38,7 +38,7 @@ function fixture(): AttestationData {
   };
 }
 
-function reader(overrides: Partial<{ pcr0Hash: string; rootCaCertHash: string; frozen: boolean; chainId: bigint; txAmountCap: bigint; registered: boolean }> = {}): OxideL1Reader {
+function reader(overrides: Partial<{ pcr0Hash: string; rootCaCertHash: string; frozen: boolean; chainId: bigint; txAmountCap: bigint; registered: boolean; codeHash: string }> = {}): OxideL1Reader {
   const att = fixture();
   return {
     chainId: async () => overrides.chainId ?? 1n,
@@ -60,6 +60,7 @@ function reader(overrides: Partial<{ pcr0Hash: string; rootCaCertHash: string; f
       rollupVersion: OXIDE_V6_MAINNET.rollupVersion,
       txAmountCap: overrides.txAmountCap ?? OXIDE_V6_MAINNET.bridge.l2TokenImmutables.maxNoteAmount,
       frozen: overrides.frozen ?? false,
+      codeHash: overrides.codeHash ?? OXIDE_V6_MAINNET.bridge.portalCodeHash,
     }),
   };
 }
@@ -143,6 +144,9 @@ describe("assertL1Pinned", () => {
     ["another PCR0 hash", { pcr0Hash: "0x" + "ee".repeat(32) }],
     ["another trust anchor", { rootCaCertHash: "0x" + "ee".repeat(32) }],
     ["another per-tx cap", { txAmountCap: 1n }],
+    ["another portal code hash", { codeHash: "0x" + "ee".repeat(32) }],
+    // An address with no code at all hashes the empty string.
+    ["no portal code", { codeHash: "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470" }],
   ])("refuses %s", async (_, overrides) => {
     await expect(assertL1Pinned(reader(overrides))).rejects.toMatchObject({ reason: "l1_not_pinned" });
   });

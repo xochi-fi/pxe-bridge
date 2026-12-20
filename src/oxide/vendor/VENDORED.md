@@ -11,7 +11,7 @@ publishes no package.
 | Source | https://github.com/aztec-labs-eng/zkmoney-public, `vendor/oxide/yarn-project/` |
 | Commit | `8fd198412a956f214639b5782d3a86e3d47ca60e` (2026-10-27) |
 | Oxide subset | `3b5e1f7c8f18e24f74d463911b319aac101f0aee` (`EXPORT-MANIFEST.json` `oxidePin`) |
-| Deployment it serves | Oxide v6 mainnet, manifest `gitSha` `3d8e29dc359023012a91d75538ed757dc9add937` (pinned in `../pins.ts`) |
+| Deployment it serves | Oxide v6 mainnet `dep-v6`. Exported at `gitSha` `3d8e29dc359023012a91d75538ed757dc9add937`; `../pins.ts` now pins `a0e3acd4e376a2a52a46e2e65447e8de44cee413` (2026-12-20, profile 0.34.0), as provenance only (drift warns, v0.4.5). There is no public zkmoney-public export at `a0e3acd4` (nor `89c41fe9`); the vendored code still serves it because PCR0 (the enclave image), the OXDAI class and token immutables, the DAI portal (and its `extcodehash`) and every security pin are unchanged, and the public `origin/main` export at `dab3d38` (2026-11-20) changed none of these vendored files |
 | License | MIT, Copyright (c) 2026 Aztec Labs: `LICENSE` and `NOTICE` here are upstream's, byte for byte. None of these files carries an SPDX header, so the repository's MIT license applies to all of them (upstream `NOTICE`). No Solidity (Apache-2.0) is vendored. |
 
 ## What was changed

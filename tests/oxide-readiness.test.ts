@@ -32,7 +32,7 @@ import { OxideAttestationProbe, type StandardAccountChainProbe } from "../src/ox
 import { DAI } from "../src/oxide/caps.js";
 import { EnclaveTrustRefused, type EnclaveRefusal } from "../src/oxide/enclave.js";
 import { OxideJournal } from "../src/oxide/journal.js";
-import { OxidePinMismatch, OxidePinUnverified, OXIDE_V6_MAINNET } from "../src/oxide/pins.js";
+import { OxidePinChecker, OxidePinMismatch, OxidePinUnverified, OXIDE_V6_MAINNET } from "../src/oxide/pins.js";
 import { OxideReadiness, type OxideReadinessOptions } from "../src/oxide/readiness.js";
 import type { OxideFeeRunway } from "../src/oxide/sender.js";
 import { createApp } from "../src/server.js";
@@ -576,15 +576,15 @@ describe("Oxide readiness", { timeout: 60_000 }, () => {
   // refused permanently (OX-6); everything else is not_ready, transient.
   it.each([
     [
-      "the manifest moved",
-      { manifestPins: { assertPinned: () => Promise.reject(new OxidePinMismatch("manifest", ["gitSha"])) } },
+      "the manifest moved a security field",
+      { manifestPins: { assertPinned: () => Promise.reject(new OxidePinMismatch("manifest", ["pcr0"])) } },
       "oxide_pin_mismatch",
       { pins: { manifest: { state: "known", pinned: false } } },
       "oxide_pin_mismatch",
     ],
     [
-      "the profile moved",
-      { manifestPins: { assertPinned: () => Promise.reject(new OxidePinMismatch("profile", ["oxide.expectedGitSha"])) } },
+      "the profile moved a security field",
+      { manifestPins: { assertPinned: () => Promise.reject(new OxidePinMismatch("profile", ["oxide.portal"])) } },
       "oxide_pin_mismatch",
       { pins: { manifest: { state: "known", pinned: false } } },
       "oxide_pin_mismatch",
@@ -1177,5 +1177,192 @@ describe("Oxide readiness", { timeout: 60_000 }, () => {
         readiness: { observe: () => Promise.reject(new Error("unused")) },
       }),
     ).toThrow(/one readiness source/);
+  });
+  // v0.4.5 policy A (Orca item 541): provenance drift is a warning, never a
+  // refusal; the security pins still refuse. Exercised through the real
+  // OxidePinChecker over the published fixtures and the HTTP /ready.
+  describe("provenance drift", () => {
+    const OTHER_SHA = "ea3459dc835ebc6161a266147cfd45fc9daf09ab";
+    const OLD_URL = "https://v6-prod.oxide.zk.money/v6/v6-prod/releases.json";
+    const fixtureJson = (name: string): Record<string, any> =>
+      JSON.parse(readFileSync(new URL(`./fixtures/oxide/${name}`, import.meta.url), "utf8"));
+
+    /** The real checker over the fixtures, `mutate` applied to fresh copies on every read. */
+    function checker(mutate: (manifest: Record<string, any>, profile: Record<string, any>) => void) {
+      const fetch = async (url: string) => {
+        const manifest = fixtureJson("releases.json");
+        const profile = fixtureJson("profile.json");
+        mutate(manifest, profile);
+        return { ok: true, status: 200, json: async () => (url === OXIDE_V6_MAINNET.profileUrl ? profile : manifest) };
+      };
+      return new OxidePinChecker({ fetch, warn: () => {} });
+    }
+    const current = (profile: Record<string, any>): Record<string, any> => profile["versions"][profile["current"]];
+
+    async function served(pins: OxidePinChecker, app_: { readinessTimeoutMs?: number; initialized?: () => boolean } = {}) {
+      const { readiness } = await readinessSetup({ manifestPins: pins });
+      const app = createApp(new FakeAztecClient(), { apiKey: "ready-key", oxideReadiness: readiness, ...app_ });
+      await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
+      const address = app.address();
+      if (!address || typeof address === "string") throw new Error("server did not bind");
+      try {
+        const response = await fetch(`http://127.0.0.1:${address.port}/ready`, {
+          headers: { authorization: "Bearer ready-key" },
+        });
+        return {
+          status: response.status,
+          body: (await response.json()) as Record<string, any>,
+          admit: await readiness.admit({ operationId: "admit-drift", recipient, amount: "1" }),
+        };
+      } finally {
+        await new Promise<void>((resolve, reject) => app.close((error) => (error ? reject(error) : resolve())));
+      }
+    }
+
+    it("serves 200 with no warnings when nothing drifted", async () => {
+      const { status, body } = await served(checker(() => {}));
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ ready: true, reasons: [], warnings: [] });
+      expect(body["oxide"]["pins"]["manifest"]).toEqual({ state: "known", pinned: true, provenanceDrift: [] });
+    });
+
+    it("gitSha drift serves 200 with a warning and still admits", async () => {
+      const { status, body, admit } = await served(
+        checker((manifest, profile) => {
+          manifest["deployments"][0]["gitSha"] = OTHER_SHA;
+          const version = profile["versions"][profile["current"]];
+          version["oxide"]["expectedGitSha"] = OTHER_SHA;
+          version["assets"][0]["expectedGitSha"] = OTHER_SHA;
+        }),
+      );
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ ready: true, reasons: [], warnings: ["oxide_gitsha_drift"], admission: { freshSend: true } });
+      expect(body["oxide"]["pins"]["manifest"]["provenanceDrift"]).toEqual([
+        { source: "manifest", field: "gitSha", pinned: OXIDE_V6_MAINNET.gitSha, live: OTHER_SHA },
+        { source: "profile", field: "oxide.expectedGitSha", pinned: OXIDE_V6_MAINNET.gitSha, live: OTHER_SHA },
+        { source: "profile", field: "assets[DAI].expectedGitSha", pinned: OXIDE_V6_MAINNET.gitSha, live: OTHER_SHA },
+      ]);
+      expect(admit).toEqual({ kind: "admitted" });
+    });
+
+    it("an allowlisted manifestUrl move serves 200 with a warning and still admits", async () => {
+      const { status, body, admit } = await served(
+        checker((_manifest, profile) => {
+          profile["versions"][profile["current"]]["oxide"]["manifestUrl"] = OLD_URL;
+        }),
+      );
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ ready: true, reasons: [], warnings: ["oxide_manifest_url_drift"] });
+      expect(admit).toEqual({ kind: "admitted" });
+    });
+
+    it.each([
+      ["chainId", (m: Record<string, any>) => (m["deployments"][0]["chainId"] = "11155111")],
+      ["rollupVersion", (m: Record<string, any>) => (m["deployments"][0]["rollupVersion"] = "1")],
+      ["teeRegistry", (m: Record<string, any>) => (m["deployments"][0]["teeRegistry"] = "0x" + "11".repeat(20))],
+      ["certManager", (m: Record<string, any>) => (m["deployments"][0]["certManager"] = "0x" + "11".repeat(20))],
+      ["pcr0", (m: Record<string, any>) => (m["deployments"][0]["pcr0"] = "00".repeat(48))],
+      ["enclaveUrl", (m: Record<string, any>) => (m["deployments"][0]["enclaveUrl"] = "https://evil.example/rpc")],
+      ["bridge.portal", (m: Record<string, any>) => (m["deployments"][0]["bridges"][0]["portal"] = "0x" + "11".repeat(20))],
+      ["bridge.portalCodeHash", (m: Record<string, any>) => (m["deployments"][0]["bridges"][0]["portalCodeHash"] = "0x" + "11".repeat(32))],
+      ["bridge.l2Token", (m: Record<string, any>) => (m["deployments"][0]["bridges"][0]["l2Token"] = "0x" + "11".repeat(32))],
+      [
+        "l2TokenImmutables.maxNoteAmount",
+        (m: Record<string, any>) => (m["deployments"][0]["bridges"][0]["l2TokenImmutables"]["maxNoteAmount"] = "1"),
+      ],
+    ])("a manifest %s move is refused (503, structural), gitSha drift or not", async (_field, mutate) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const { status, body, admit } = await served(
+        checker((manifest) => {
+          manifest["deployments"][0]["gitSha"] = OTHER_SHA;
+          mutate(manifest);
+        }),
+      );
+      expect(status).toBe(503);
+      expect(body).toMatchObject({ ready: false, reasons: ["oxide_pin_mismatch"], warnings: [] });
+      expect(admit).toEqual({ kind: "refused", reason: "oxide_pin_mismatch", retryable: false });
+    });
+
+    it.each([
+      ["oxide.portal", (p: Record<string, any>) => (current(p)["oxide"]["portal"] = "0x" + "11".repeat(20))],
+      ["DAI asset portal", (p: Record<string, any>) => (current(p)["assets"][0]["portal"] = "0x" + "11".repeat(20))],
+      ["shared.l1ChainId", (p: Record<string, any>) => (p["shared"]["l1ChainId"] = 11155111)],
+      ["shared.rollupVersion", (p: Record<string, any>) => (p["shared"]["rollupVersion"] = "1")],
+      ["a manifestUrl off the allowlist", (p: Record<string, any>) => (current(p)["oxide"]["manifestUrl"] = "https://evil.example/releases.json")],
+    ])("a profile %s move is refused (503, structural), gitSha drift or not", async (_field, mutate) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const { status, body, admit } = await served(
+        checker((_manifest, profile) => {
+          current(profile)["oxide"]["expectedGitSha"] = OTHER_SHA;
+          mutate(profile);
+        }),
+      );
+      expect(status).toBe(503);
+      expect(body).toMatchObject({ ready: false, reasons: ["oxide_pin_mismatch"], warnings: [] });
+      expect(admit).toEqual({ kind: "refused", reason: "oxide_pin_mismatch", retryable: false });
+    });
+
+    // Provenance never blocks: a short, odd or missing sha is a warning.
+    it.each([
+      ["a short manifest gitSha", (m: Record<string, any>) => (m["deployments"][0]["gitSha"] = "a0e3acd4")],
+      ["a missing manifest gitSha", (m: Record<string, any>) => delete m["deployments"][0]["gitSha"]],
+      ["a missing profile expectedGitSha", (_m: Record<string, any>, p: Record<string, any>) => delete current(p)["oxide"]["expectedGitSha"]],
+      ["a short DAI asset expectedGitSha", (_m: Record<string, any>, p: Record<string, any>) => (current(p)["assets"][0]["expectedGitSha"] = "a0e3")],
+    ])("%s serves 200 with a warning and admits", async (_case, mutate) => {
+      const { status, body, admit } = await served(checker(mutate));
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ ready: true, reasons: [], warnings: ["oxide_gitsha_drift"] });
+      expect(body["oxide"]["pins"]["manifest"]["provenanceDrift"]).toHaveLength(1);
+      expect(admit).toEqual({ kind: "admitted" });
+    });
+
+    it("the manifestUrl in another case and with :443 is not drift", async () => {
+      const { status, body } = await served(
+        checker((_manifest, profile) => {
+          current(profile)["oxide"]["manifestUrl"] = "https://CDN.zk.money:443/manifest/v6/v6-prod/releases.json";
+        }),
+      );
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ ready: true, warnings: [] });
+    });
+
+    it("a hung zk.money host answers a structured 503 oxide_pins_unknown, not readiness_observation_failed", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      // The pin deadline (shortened here like the server's) is under the readiness deadline.
+      const hung = new OxidePinChecker({ fetch: () => new Promise<never>(() => {}), timeoutMs: 100, warn: () => {} });
+      const { status, body } = await served(hung, { readinessTimeoutMs: 2_000 });
+      expect(status).toBe(503);
+      expect(body).toMatchObject({ ready: false, reasons: ["oxide_pins_unknown"], warnings: [] });
+      expect(body["oxide"]["pins"]["manifest"]).toEqual({ state: "unknown", reason: "oxide_pins_unknown" });
+    });
+
+    it("the fallback 503 bodies carry warnings: [] in Oxide mode", async () => {
+      const { status, body } = await served(checker(() => {}), { initialized: () => false });
+      expect(status).toBe(503);
+      expect(body).toEqual({ ready: false, reasons: ["initializing"], warnings: [] });
+      const failing = { observe: () => Promise.reject(new Error("boom")) };
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const app = createApp(new FakeAztecClient(), { apiKey: "ready-key", oxideReadiness: failing as never });
+      await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
+      const address = app.address();
+      if (!address || typeof address === "string") throw new Error("server did not bind");
+      try {
+        const response = await fetch(`http://127.0.0.1:${address.port}/ready`, { headers: { authorization: "Bearer ready-key" } });
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({ ready: false, reasons: ["readiness_observation_failed"], warnings: [] });
+      } finally {
+        await new Promise<void>((resolve, reject) => app.close((error) => (error ? reject(error) : resolve())));
+      }
+      const noKey = createApp(new FakeAztecClient(), { oxideReadiness: failing as never });
+      await new Promise<void>((resolve) => noKey.listen(0, "127.0.0.1", resolve));
+      const noKeyAddress = noKey.address();
+      if (!noKeyAddress || typeof noKeyAddress === "string") throw new Error("server did not bind");
+      try {
+        const response = await fetch(`http://127.0.0.1:${noKeyAddress.port}/ready`);
+        expect(await response.json()).toEqual({ ready: false, reasons: ["api_key_unconfigured"], warnings: [] });
+      } finally {
+        await new Promise<void>((resolve, reject) => noKey.close((error) => (error ? reject(error) : resolve())));
+      }
+    });
   });
 });

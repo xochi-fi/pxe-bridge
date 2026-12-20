@@ -5,7 +5,7 @@ import type { NodeNetwork } from "../types.js";
 import type { OxideAllowlist } from "./allowlist.js";
 import { capRefusal, WINDOW_MS, type OxideCapsConfig } from "./caps.js";
 import { EnclaveTrustRefused, enclaveRefusalPermanent, type EnclaveRefusal } from "./enclave.js";
-import { OxidePinMismatch } from "./pins.js";
+import { OxidePinMismatch, type OxidePinReport, type OxideProvenanceDrift } from "./pins.js";
 import { oxideFeeRunwayReasons, type OxideFeeRunway } from "./sender.js";
 
 /**
@@ -31,6 +31,14 @@ import { oxideFeeRunwayReasons, type OxideFeeRunway } from "./sender.js";
  * class only: an RPC error message can carry its URL and API key.
  */
 
+/**
+ * Non-blocking findings: `ready` and admission ignore them. Provenance drift
+ * (policy A, Orca item 541): the published Oxide build (`gitSha` /
+ * `expectedGitSha`) or the manifest location moved while every security pin
+ * still holds. Details are in `oxide.pins.manifest.provenanceDrift`.
+ */
+export type OxideReadinessWarning = "oxide_gitsha_drift" | "oxide_manifest_url_drift";
+
 /** Known facts are flat objects; unknown ones carry only the reason. */
 export type OxideFact<T extends object> = ({ state: "known" } & T) | { state: "unknown"; reason: ReadinessReason };
 
@@ -39,6 +47,8 @@ export interface OxideReadinessProjection {
   ready: boolean;
   /** Serving-health reasons. */
   reasons: ReadinessReason[];
+  /** Never affect `ready` or admission; empty when nothing drifted (or the pins are not known). */
+  warnings: OxideReadinessWarning[];
   /** Capacity for one more fresh send: `ready` and no capacity reason. */
   admission: { freshSend: boolean; reasons: ReadinessReason[] };
   /** Unix seconds. */
@@ -83,7 +93,13 @@ export interface OxideReadinessProjection {
       windowHeadroom: string;
     }>;
     pins: {
-      manifest: OxideFact<{ pinned: boolean }>;
+      /**
+       * Security pins of the manifest and profile. `provenanceDrift` lists
+       * each provenance field (`{source, field}`, the labels of the
+       * `xochi_oxide_manifest_pin_match` series) whose live value differs from
+       * the pin; present only when `pinned` is true.
+       */
+      manifest: OxideFact<{ pinned: boolean; provenanceDrift?: OxideProvenanceDrift[] }>;
       l1: OxideFact<{ pinned: boolean; portalFrozen: boolean }>;
     };
     enclave: OxideFact<{ attested: boolean }>;
@@ -122,7 +138,7 @@ export interface OxideReadinessOptions {
   balance: { privateBalance(): Promise<{ observed: bigint; syncedBlock: number }> };
   feeRunway: () => Promise<ReadinessFact<OxideFeeRunway>>;
   /** The published Oxide manifest and zk.money profile (`OxidePinChecker.assertPinned`, itself cached 5 minutes). */
-  manifestPins: { assertPinned(): Promise<void> };
+  manifestPins: { assertPinned(): Promise<OxidePinReport | void> };
   l1Pins: OxideL1PinSource;
   enclave: { attestEnclave(): Promise<void> };
   node: { isReady(): Promise<boolean> };
@@ -228,7 +244,7 @@ export class OxideReadiness {
   /** `atMs` is when the read STARTED (before the synced header), never later than the state it reflects. */
   private balanceSnapshot: { observed: bigint; syncedBlock: number; atMs: number } | undefined;
   private balanceRefresh: { promise: Promise<void>; startedAt: number } | undefined;
-  private readonly manifestCache: SuccessCache<OxideFact<{ pinned: boolean }>>;
+  private readonly manifestCache: SuccessCache<OxideReadinessProjection["oxide"]["pins"]["manifest"]>;
   private readonly l1Cache: SuccessCache<OxideFact<{ pinned: boolean; portalFrozen: boolean }>>;
   private readonly enclaveCache: SuccessCache<EnclaveRead>;
 
@@ -245,7 +261,9 @@ export class OxideReadiness {
    * - a recipient outside the private allowlist, a non-positive amount or one
    *   above `maxPerTx` is refused permanently (requote);
    * - a bridge whose live deployment is no longer the pinned one -- the
-   *   manifest or profile moved (`oxide_pin_mismatch`, #744), L1 is not the
+   *   manifest or profile moved a SECURITY field (`oxide_pin_mismatch`, #744;
+   *   since v0.4.5 `gitSha`/`expectedGitSha`/`manifestUrl` drift is only a
+   *   warning, Orca item 541), L1 is not the
    *   pinned chain/registry/portal (`enclave_refused:l1_not_pinned`), or the
    *   enclave's PCR0 is not the pinned image hashing to
    *   `TeeRegistry.PCR0_HASH()` (`enclave_refused:pcr0_not_pinned` /
@@ -367,7 +385,13 @@ export class OxideReadiness {
     for (const reason of runway.reasons) capacity.add(reason);
     const feeRunway = runway.projected;
     if (add(capacity, caps) && caps.windowHeadroom === "0") capacity.add("spend_window_exhausted");
-    if (add(health, manifest) && !manifest.pinned) health.add("oxide_pin_mismatch");
+    const warnings = new Set<OxideReadinessWarning>();
+    if (add(health, manifest)) {
+      if (!manifest.pinned) health.add("oxide_pin_mismatch");
+      for (const drift of manifest.provenanceDrift ?? []) {
+        warnings.add(drift.field === "oxide.manifestUrl" ? "oxide_manifest_url_drift" : "oxide_gitsha_drift");
+      }
+    }
     if (add(health, l1)) {
       if (!l1.pinned) health.add("oxide_l1_not_pinned");
       if (l1.portalFrozen) health.add("oxide_portal_frozen");
@@ -383,6 +407,7 @@ export class OxideReadiness {
     const projection: OxideReadinessProjection = {
       ready,
       reasons: [...health],
+      warnings: [...warnings],
       admission: { freshSend: ready && capacity.size === 0, reasons: [...capacity] },
       observedAt: nowSeconds,
       sendMode: "oxide",
@@ -519,10 +544,10 @@ export class OxideReadiness {
     });
   }
 
-  private async manifestPins(): Promise<OxideFact<{ pinned: boolean }>> {
+  private async manifestPins(): Promise<OxideReadinessProjection["oxide"]["pins"]["manifest"]> {
     try {
-      await this.options.manifestPins.assertPinned();
-      return known({ pinned: true });
+      const report = await this.options.manifestPins.assertPinned();
+      return known({ pinned: true, provenanceDrift: report?.drift ?? [] });
     } catch (cause) {
       console.error(`[oxide] Manifest/profile pin check: ${errorClass(cause)}`);
       return cause instanceof OxidePinMismatch ? known({ pinned: false }) : unknown("oxide_pins_unknown");
