@@ -1,7 +1,7 @@
 import { createServer, request, type RequestListener } from "node:http";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
   recoverReadinessSigner,
@@ -1361,6 +1361,176 @@ describe("attestation configuration and root outbox", () => {
       ).toHaveLength(1);
       expect(ctx.journal.pendingRootUpdates()).toHaveLength(1);
     } finally {
+      await close();
+      ctx.journal.close();
+    }
+  });
+
+  it("forgets the backoff on restart and sends the pending envelope at once", async () => {
+    const clock = NOW;
+    const ctx = await setup([{ address: recipient, index: 137 }], () => clock);
+    const { received, relay } = recordingRelay(() => 503);
+    const { url, close } = await relay;
+    try {
+      const relayConfig = { url, token: "relay-token" };
+      const first = new RootUpdatePublisher(ctx.producer, ctx.probe, ctx.journal, relayConfig);
+      await first.tick();
+      await first.tick();
+      expect(received).toHaveLength(1);
+
+      // Same journal, same clock, a new process: no backoff to honour, and the
+      // pending envelope for the current root is reused, not re-signed.
+      const restarted = new RootUpdatePublisher(ctx.producer, ctx.probe, ctx.journal, relayConfig);
+      await restarted.tick();
+      expect(received).toHaveLength(2);
+      expect(received[1]).toEqual(received[0]);
+      expect(ctx.journal.pendingRootUpdates()).toMatchObject([{ attempts: 2 }]);
+    } finally {
+      await close();
+      ctx.journal.close();
+    }
+  });
+
+  it("clears the backoff after a 204, so the next envelope starts from the base delay", async () => {
+    let clock = NOW;
+    const ctx = await setup([{ address: recipient, index: 137 }], () => clock);
+    let status = 503;
+    const { received, relay } = recordingRelay(() => status);
+    const { url, close } = await relay;
+    try {
+      const publisher = new RootUpdatePublisher(ctx.producer, ctx.probe, ctx.journal, {
+        url,
+        token: "relay-token",
+      });
+      await publisher.tick();
+      clock += rootUpdateRetryDelaySeconds(1);
+      await publisher.tick();
+      expect(received).toHaveLength(2);
+
+      status = 204;
+      clock += rootUpdateRetryDelaySeconds(2);
+      await publisher.tick();
+      expect(received).toHaveLength(3);
+      expect(ctx.journal.pendingRootUpdates()).toEqual([]);
+
+      // A new root after the 204 goes out on the same tick, and its first
+      // failure waits the base delay, not the third step of the old run.
+      status = 503;
+      const changedRoot = known(descriptor.network, "0x" + "44".repeat(32));
+      if (changedRoot.state !== "known") throw new Error("unreachable");
+      changedRoot.value.finalized.blockNumber = "8";
+      ctx.probe.observation = changedRoot;
+      await publisher.tick();
+      expect(received).toHaveLength(4);
+      clock += rootUpdateRetryDelaySeconds(1) - 1;
+      await publisher.tick();
+      expect(received).toHaveLength(4);
+      clock += 1;
+      await publisher.tick();
+      expect(received).toHaveLength(5);
+      expect(received[4]).toEqual(received[3]);
+    } finally {
+      await close();
+      ctx.journal.close();
+    }
+  });
+
+  it("replaces an expired envelope and sends the fresh one once the chain is observable", async () => {
+    let clock = NOW;
+    const ctx = await setup([{ address: recipient, index: 137 }], () => clock);
+    let status = 503;
+    const audits: AttestationAuditEvent[] = [];
+    const { received, relay } = recordingRelay(() => status);
+    const { url, close } = await relay;
+    try {
+      const publisher = new RootUpdatePublisher(
+        ctx.producer,
+        ctx.probe,
+        ctx.journal,
+        { url, token: "relay-token" },
+        (event) => audits.push(event),
+      );
+      await publisher.tick();
+      expect(received).toHaveLength(1);
+      const expired = ctx.journal.pendingRootUpdates()[0]?.id;
+
+      const observe = ctx.probe.observeAttestationChain.bind(ctx.probe);
+      ctx.probe.observeAttestationChain = () => Promise.reject(new Error("node down"));
+      clock = NOW + FINALIZED_MAX_AGE_SECONDS;
+      await publisher.tick();
+      expect(received).toHaveLength(1);
+
+      // The node is back and the chain has moved on: a fresh finalized block.
+      const current = ctx.probe.observation;
+      if (current.state !== "known") throw new Error("unreachable");
+      current.value.finalized = {
+        ...current.value.finalized,
+        blockNumber: "8",
+        timestamp: String(clock - 10),
+      };
+      ctx.probe.observeAttestationChain = observe;
+      status = 204;
+      await publisher.tick();
+      expect(received).toHaveLength(2);
+      expect(received[1]?.key).not.toBe(received[0]?.key);
+      expect(received[1]?.body).toMatchObject({ record: { attestedAt: clock } });
+      expect(ctx.journal.pendingRootUpdates()).toEqual([]);
+      expect(ctx.journal.latestRootUpdate()?.id).not.toBe(expired);
+      expect(audits).toContainEqual({
+        method: "RootUpdate",
+        outcome: "retired",
+        reason: "superseded",
+      });
+    } finally {
+      await close();
+      ctx.journal.close();
+    }
+  });
+
+  it("reports an unparseable envelope as invalid, not expired, and never sends it", async () => {
+    const ctx = await setup([{ address: recipient, index: 137 }]);
+    const audits: AttestationAuditEvent[] = [];
+    const { received, relay } = recordingRelay(() => 204);
+    const { url, close } = await relay;
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      ctx.journal.enqueueRootUpdate({
+        id: "corrupt-row",
+        root: "0x" + "55".repeat(32),
+        rootBlock: "99",
+        payload: { not: "an envelope" },
+        idempotencyKey: "corrupt-key",
+      });
+      const observe = ctx.probe.observeAttestationChain.bind(ctx.probe);
+      ctx.probe.observeAttestationChain = () => Promise.reject(new Error("node down"));
+      const publisher = new RootUpdatePublisher(
+        ctx.producer,
+        ctx.probe,
+        ctx.journal,
+        { url, token: "relay-token" },
+        (event) => audits.push(event),
+      );
+      await publisher.tick();
+      await publisher.tick();
+      expect(received).toHaveLength(0);
+      const retired = audits.filter((event) => event.outcome === "retired");
+      expect(retired).toEqual([
+        { method: "RootUpdate", outcome: "retired", reason: "invalid_envelope" },
+      ]);
+      expect(error).toHaveBeenCalledWith(expect.stringContaining("corrupt-row"));
+
+      // A fresh record supersedes it and is the only one sent.
+      ctx.probe.observeAttestationChain = observe;
+      await publisher.tick();
+      expect(received).toHaveLength(1);
+      expect(ctx.journal.pendingRootUpdates()).toEqual([]);
+      expect(audits).toContainEqual({
+        method: "RootUpdate",
+        outcome: "retired",
+        reason: "superseded",
+      });
+    } finally {
+      error.mockRestore();
       await close();
       ctx.journal.close();
     }

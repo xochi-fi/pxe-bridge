@@ -740,7 +740,9 @@ status other than `204`, recorded as `relay status <n>`) is retried after
 in memory, so a restart sends at once. An envelope whose `attestedAt` is 7,200
 seconds old (the Worker's readiness max age) is never sent again
 (`retired` / `expired`, once); the next successful observation enqueues a fresh
-record that replaces it. Only the
+record that replaces it. An envelope that no longer parses is held the same
+way (`retired` / `invalid_envelope`, once, with an error log naming its row
+id) until a fresh record supersedes it. Only the
 configured URL's own `204` is acceptance; redirects are refused. A new record
 is enqueued when the finalized root differs from the latest envelope's, when
 the corridor changed, when the latest `attestedAt` is 3,600 seconds old, and

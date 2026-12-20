@@ -377,7 +377,8 @@ export interface AttestationAuditEvent {
     | "relay_rejected"
     | "finalized_tip_not_advanced"
     | "superseded"
-    | "expired";
+    | "expired"
+    | "invalid_envelope";
 }
 
 export interface AttestationProducerOptions {
@@ -922,7 +923,19 @@ export class RootUpdatePublisher {
     if (entry === undefined) return;
     const envelope = RootUpdateEnvelopeSchema.safeParse(entry.payload);
     const now = this.producer.now();
-    if (!envelope.success || now - envelope.data.record.attestedAt >= FINALIZED_MAX_AGE_SECONDS) {
+    if (!envelope.success) {
+      // Unsendable as stored. A fresh record supersedes it on the next
+      // observation (`needsFreshRecord` treats it as stale), which retires it.
+      if (this.reportedExpiredId !== entry.id) {
+        this.reportedExpiredId = entry.id;
+        console.error(
+          `[attestation] RootUpdate envelope ${entry.id} does not parse; holding it until superseded`,
+        );
+        this.audit?.({ method: "RootUpdate", outcome: "retired", reason: "invalid_envelope" });
+      }
+      return;
+    }
+    if (now - envelope.data.record.attestedAt >= FINALIZED_MAX_AGE_SECONDS) {
       // A fresher record supersedes it once the chain can be observed again
       // (`needsFreshRecord`); until then there is nothing worth sending.
       if (this.reportedExpiredId !== entry.id) {
