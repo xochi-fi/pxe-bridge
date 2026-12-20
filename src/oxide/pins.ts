@@ -50,6 +50,16 @@ export const OXIDE_V6_MAINNET = {
   oxideTokenClassId: "0x27df40f914de0e4368b39b4d02821d42573dfe703502c3e7a44f5254345f3949",
 } as const;
 
+/**
+ * The deployment string the Oxide send journal was created under, and must
+ * keep forever (`identity_deployment` in its meta). FROZEN: it is the v0.4.0
+ * pin `deploymentId:gitSha` and is deliberately independent of re-pins, which
+ * before v0.4.5 changed it and opened the mainnet journal disabled
+ * (`account_mismatch`). Changing it needs a journal migration; never derive it
+ * from `OXIDE_V6_MAINNET.gitSha`.
+ */
+export const OXIDE_JOURNAL_DEPLOYMENT = "dep-v6:3d8e29dc359023012a91d75538ed757dc9add937";
+
 export type OxidePins = typeof OXIDE_V6_MAINNET;
 
 /** The live manifest or profile no longer describes the pinned deployment. */
