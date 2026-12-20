@@ -96,6 +96,16 @@ export const OXIDE_MANIFEST_ORIGINS: readonly string[] = ["https://cdn.zk.money"
  * before v0.4.5 changed it and opened the mainnet journal disabled
  * (`account_mismatch`). Changing it needs a journal migration; never derive it
  * from `OXIDE_V6_MAINNET.gitSha`.
+ *
+ * Consequence: a re-pin that changes only the enclave image (PCR0) no longer
+ * rotates the journal, where the gitSha-bound string did. That is acceptable
+ * because the journal records OXDAI sends from one account of one token, not
+ * enclave trust: PCR0, its registry hash and the attestation are verified
+ * before every seal, whatever the journal says, and the spend window and
+ * committed principal are the same token's either way. A new token still
+ * rotates it: the journal identity also binds `token` (the pinned l2Token,
+ * which commits to the portal and TeeRegistry), so an l2Token re-pin opens
+ * the old journal disabled until an operator migrates or starts a new one.
  */
 export const OXIDE_JOURNAL_DEPLOYMENT = "dep-v6:3d8e29dc359023012a91d75538ed757dc9add937";
 
@@ -130,6 +140,32 @@ export interface OxideProvenanceDrift {
 }
 
 type Json = Record<string, unknown>;
+
+/** The longest published value `/ready` and the logs carry; anything longer is cut. */
+export const PROVENANCE_VALUE_MAX = 256;
+
+/**
+ * A published value as `/ready` and the logs may carry it: control characters
+ * replaced, at most `PROVENANCE_VALUE_MAX` characters, a missing value named.
+ * The files come from allowlisted origins, but nothing about a provenance
+ * value is otherwise checked any more.
+ */
+export function reportableValue(value: unknown): string {
+  if (value === undefined) return "(missing)";
+  const text = typeof value === "string" ? value : JSON.stringify(value) ?? String(value);
+  const clean = text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, "?");
+  return clean.length > PROVENANCE_VALUE_MAX ? `${clean.slice(0, PROVENANCE_VALUE_MAX - 1)}\u2026` : clean;
+}
+
+/** `new URL(url).href` (lowercase host, default port dropped), or undefined when it does not parse. */
+function normalizedUrl(url: unknown): string | undefined {
+  if (typeof url !== "string") return undefined;
+  try {
+    return new URL(url).href;
+  } catch {
+    return undefined;
+  }
+}
 
 function isObject(value: unknown): value is Json {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -204,7 +240,7 @@ export function manifestProvenanceDrift(
 ): OxideProvenanceDrift[] {
   const d = pinnedDeployment(manifest, pins);
   if (typeof d === "string" || same(d["gitSha"], pins.gitSha)) return [];
-  return [{ source: "manifest", field: "gitSha", pinned: pins.gitSha, live: String(d["gitSha"]) }];
+  return [{ source: "manifest", field: "gitSha", pinned: pins.gitSha, live: reportableValue(d["gitSha"]) }];
 }
 
 /**
@@ -287,14 +323,16 @@ export function profileProvenanceDrift(
   if (typeof version === "string") return [];
   const out: OxideProvenanceDrift[] = [];
   const check = (field: string, live: unknown, pinned: string) => {
-    if (!same(live, pinned)) out.push({ source: "profile", field, pinned, live: String(live) });
+    if (!same(live, pinned)) out.push({ source: "profile", field, pinned, live: reportableValue(live) });
   };
-  if (version.oxide["manifestUrl"] !== pins.manifestUrl) {
+  // Compared normalized: `https://CDN.zk.money:443/...` is the pinned location.
+  const liveUrl = normalizedUrl(version.oxide["manifestUrl"]);
+  if (liveUrl !== normalizedUrl(pins.manifestUrl)) {
     out.push({
       source: "profile",
       field: "oxide.manifestUrl",
       pinned: pins.manifestUrl,
-      live: String(version.oxide["manifestUrl"]),
+      live: reportableValue(liveUrl ?? version.oxide["manifestUrl"]),
     });
   }
   check("oxide.expectedGitSha", version.oxide["expectedGitSha"], pins.gitSha);
@@ -349,8 +387,8 @@ function bridgeShaped(bridge: unknown, pins: OxidePins): bridge is Json {
 
 function deploymentShaped(deployment: unknown, pins: OxidePins): deployment is Json {
   if (!isObject(deployment) || typeof deployment["deploymentId"] !== "string") return false;
+  // `gitSha` is provenance: any value, or none, is a warning, never unverified.
   for (const [actual, expected] of [
-    [deployment["gitSha"], pins.gitSha],
     [deployment["chainId"], pins.l1ChainId],
     [deployment["rollupVersion"], pins.rollupVersion],
     [deployment["teeRegistry"], pins.teeRegistry],
@@ -395,23 +433,32 @@ export function profileShaped(profile: unknown, pins: OxidePins = OXIDE_V6_MAINN
     // is a refusal (`profileMismatches`), never merely unverified.
     typeof oxide["manifestUrl"] !== "string" ||
     oxide["manifestUrl"].length === 0 ||
-    !scalarShaped(oxide["portal"], pins.bridge.portal) ||
-    !scalarShaped(oxide["expectedGitSha"], pins.gitSha)
+    !scalarShaped(oxide["portal"], pins.bridge.portal)
   ) return false;
+  // `expectedGitSha` (here and per asset) is provenance: any value, or none,
+  // is a warning, never unverified.
   return version["assets"].every(
     (asset) =>
       isObject(asset) &&
       typeof asset["symbol"] === "string" &&
-      scalarShaped(asset["portal"], pins.bridge.portal) &&
-      scalarShaped(asset["expectedGitSha"], pins.gitSha),
+      scalarShaped(asset["portal"], pins.bridge.portal),
   );
 }
 
 export interface PinCheckerOptions {
-  fetch?: (url: string, init: { signal: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+  /**
+   * Always called with `redirect: "error"`: a redirect, even within an
+   * allowlisted origin, is never followed (the check would otherwise read a
+   * location the allowlist never saw).
+   */
+  fetch?: (
+    url: string,
+    init: { signal: AbortSignal; redirect: "error" },
+  ) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
   now?: () => number;
   /** How long one successful check is trusted. */
   ttlMs?: number;
+  /** One deadline for the profile AND manifest reads together (`PIN_CHECK_DEADLINE_MS`). */
   timeoutMs?: number;
   pins?: OxidePins;
   /** `OXIDE_MANIFEST_ORIGINS` unless a test narrows it. */
@@ -428,7 +475,13 @@ export interface OxidePinReport {
 }
 
 export const PIN_CHECK_TTL_MS = 5 * 60_000;
-const PIN_FETCH_TIMEOUT_MS = 10_000;
+/**
+ * One deadline for both reads of a check (profile, then manifest, bodies
+ * included). Well under the server's 20 s readiness deadline
+ * (`READINESS_TIMEOUT_MS`), so a hung zk.money host gives `/ready` a
+ * structured `oxide_pins_unknown`, never `readiness_observation_failed`.
+ */
+export const PIN_CHECK_DEADLINE_MS = 8_000;
 
 /**
  * Reads the profile, then the manifest at the profile's (allowlisted)
@@ -450,10 +503,10 @@ export class OxidePinChecker {
   private generation = 0;
 
   constructor(options: PinCheckerOptions = {}) {
-    this.fetchImpl = options.fetch ?? ((url, init) => fetch(url, { signal: init.signal, redirect: "error" }));
+    this.fetchImpl = options.fetch ?? ((url, init) => fetch(url, { signal: init.signal, redirect: init.redirect }));
     this.now = options.now ?? Date.now;
     this.ttlMs = options.ttlMs ?? PIN_CHECK_TTL_MS;
-    this.timeoutMs = options.timeoutMs ?? PIN_FETCH_TIMEOUT_MS;
+    this.timeoutMs = options.timeoutMs ?? PIN_CHECK_DEADLINE_MS;
     this.pins = options.pins ?? OXIDE_V6_MAINNET;
     this.origins = options.manifestOrigins ?? OXIDE_MANIFEST_ORIGINS;
     this.warn = options.warn ?? ((line) => console.warn(line));
@@ -472,7 +525,16 @@ export class OxidePinChecker {
     if (this.verified !== undefined && at - this.verified.at < this.ttlMs) return this.verified.report;
     this.verified = undefined;
     const generation = ++this.generation;
-    const profile = await this.read(this.pins.profileUrl);
+    const deadline = new PinDeadline(this.timeoutMs);
+    try {
+      return await this.check(at, generation, deadline);
+    } finally {
+      deadline.clear();
+    }
+  }
+
+  private async check(at: number, generation: number, deadline: PinDeadline): Promise<OxidePinReport> {
+    const profile = await this.read(this.pins.profileUrl, deadline);
     if (!profileShaped(profile, this.pins)) {
       throw new OxidePinUnverified(`${this.pins.profileUrl}: not a complete wallet profile`);
     }
@@ -486,9 +548,9 @@ export class OxidePinChecker {
     }
     // The parsed form: what fetch requests, with any tab or newline already stripped.
     const manifestUrl = new URL(version.oxide["manifestUrl"]).href;
-    const manifest = await this.read(manifestUrl);
+    const manifest = await this.read(manifestUrl, deadline);
     if (!manifestShaped(manifest, this.pins)) {
-      throw new OxidePinUnverified(`${manifestUrl}: not a complete releases manifest`);
+      throw new OxidePinUnverified(`${reportableValue(manifestUrl)}: not a complete releases manifest`);
     }
     const manifestOff = manifestMismatches(manifest, this.pins);
     if (manifestOff.length > 0) throw new OxidePinMismatch("manifest", manifestOff);
@@ -501,23 +563,60 @@ export class OxidePinChecker {
           .join("; ")}`,
       );
     }
-    const report = { manifestUrl, drift };
+    const report = { manifestUrl: reportableValue(manifestUrl), drift };
     if (generation === this.generation) this.verified = { at, report };
     return report;
   }
 
-  private async read(url: string): Promise<unknown> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+  /** One read, raced against the check's shared deadline (a fetch that ignores its signal still ends). */
+  private async read(url: string, deadline: PinDeadline): Promise<unknown> {
     try {
-      const response = await this.fetchImpl(url, { signal: controller.signal });
-      if (!response.ok) throw new OxidePinUnverified(`${url} answered HTTP ${response.status}`);
-      return await response.json();
+      return await deadline.race(
+        (async () => {
+          const response = await this.fetchImpl(url, { signal: deadline.signal, redirect: "error" });
+          // `ok` is 2xx only: a 3xx answered without following (manual mode) is unverified too.
+          if (!response.ok) throw new OxidePinUnverified(`${reportableValue(url)} answered HTTP ${response.status}`);
+          return await response.json();
+        })(),
+      );
     } catch (cause) {
       if (cause instanceof OxidePinUnverified) throw cause;
-      throw new OxidePinUnverified(`${url}: ${(cause as Error).message ?? String(cause)}`, { cause });
-    } finally {
-      clearTimeout(timer);
+      throw new OxidePinUnverified(`${reportableValue(url)}: ${(cause as Error).message ?? String(cause)}`, { cause });
     }
+  }
+}
+
+/** The single deadline both reads of one check share. */
+class PinDeadline {
+  private readonly controller = new AbortController();
+  private readonly timer: ReturnType<typeof setTimeout>;
+  private readonly expired: Promise<never>;
+
+  constructor(ms: number) {
+    let fire!: (cause: Error) => void;
+    this.expired = new Promise<never>((_, reject) => {
+      fire = reject;
+    });
+    // Never an unhandled rejection when no read is waiting on it.
+    this.expired.catch(() => undefined);
+    this.timer = setTimeout(() => {
+      const cause = new Error(`pin check deadline of ${ms} ms passed`);
+      this.controller.abort(cause);
+      fire(cause);
+    }, ms);
+  }
+
+  get signal(): AbortSignal {
+    return this.controller.signal;
+  }
+
+  race<T>(work: Promise<T>): Promise<T> {
+    // A read that settles after the deadline must not surface as unhandled.
+    work.catch(() => undefined);
+    return Promise.race([work, this.expired]);
+  }
+
+  clear(): void {
+    clearTimeout(this.timer);
   }
 }

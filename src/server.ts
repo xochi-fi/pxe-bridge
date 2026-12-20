@@ -36,7 +36,7 @@ export const RESPONSE_TIMEOUT_MS = 150_000;
 
 // A readiness probe is diagnostic, not a settlement. Return a typed 503 before
 // the general response deadline if an authenticated backend observation hangs.
-const READINESS_TIMEOUT_MS = 20_000;
+export const READINESS_TIMEOUT_MS = 20_000;
 
 // The one deadline of a createNote, started when the request is handled and
 // spent by admission, cooldown, proving, the may-broadcast query and the
@@ -411,6 +411,10 @@ export function createApp(client: IAztecClient, opts: ServerOptions = {}): Serve
     ? { observe: currentReadinessObservation }
     : undefined;
   const observeServedReadiness = currentOxideObservation ?? currentReadinessObservation;
+  // The Oxide projection always carries `warnings`; its fallback 503 bodies
+  // do too, so a consumer never has to special-case their absence. The
+  // standard-mode /ready shape is unchanged.
+  const fallbackWarnings: { warnings?: never[] } = opts.oxideReadiness ? { warnings: [] } : {};
   const readinessRateLimiter = new RateLimiter(RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_MS);
   const rpcRateLimiter = new RateLimiter(RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_MS);
   const recoveryRateLimiter = new RateLimiter(RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_MS);
@@ -550,7 +554,7 @@ export function createApp(client: IAztecClient, opts: ServerOptions = {}): Serve
       if (req.method === "GET" && pathname === "/ready") {
         const readyIp = req.socket.remoteAddress ?? "unknown";
         if (!opts.apiKey) {
-          sendJson(res, 503, { ready: false, reasons: ["api_key_unconfigured"] });
+          sendJson(res, 503, { ready: false, reasons: ["api_key_unconfigured"], ...fallbackWarnings });
           return;
         }
         if (rejectedUnauthenticated(req, res, opts.apiKey, readyIp)) return;
@@ -559,11 +563,11 @@ export function createApp(client: IAztecClient, opts: ServerOptions = {}): Serve
           return;
         }
         if (opts.initialized && !opts.initialized()) {
-          sendJson(res, 503, { ready: false, reasons: ["initializing"] });
+          sendJson(res, 503, { ready: false, reasons: ["initializing"], ...fallbackWarnings });
           return;
         }
         if (!observeServedReadiness) {
-          sendJson(res, 503, { ready: false, reasons: ["readiness_observer_unconfigured"] });
+          sendJson(res, 503, { ready: false, reasons: ["readiness_observer_unconfigured"], ...fallbackWarnings });
           return;
         }
         try {
@@ -599,7 +603,7 @@ export function createApp(client: IAztecClient, opts: ServerOptions = {}): Serve
           ) {
             reasons.push("backend_capacity_exhausted");
           }
-          sendJson(res, 503, { ready: false, reasons });
+          sendJson(res, 503, { ready: false, reasons, ...fallbackWarnings });
         }
         return;
       }

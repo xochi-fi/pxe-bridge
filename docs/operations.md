@@ -598,13 +598,27 @@ and an exact `gitSha`/`manifestUrl` pin blocked mainnet Oxide sends from
 - **The manifest is read from the profile's `oxide.manifestUrl`**, which must
   be https on `cdn.zk.money` or `v6-prod.oxide.zk.money` (default port, no
   credentials). Any other location is `oxide_pin_mismatch` and is never fetched.
+- **Provenance never blocks.** A `gitSha` or `expectedGitSha` of any form
+  (short, odd, missing) is drift, never `oxide_pins_unknown`. `manifestUrl` is
+  compared normalized (`new URL().href`: host case and `:443` are not drift).
+  Reported values are capped at 256 characters with control characters
+  replaced.
+- **Reads:** profile then manifest, under ONE 8-second deadline
+  (`PIN_CHECK_DEADLINE_MS`, under the 20-second readiness deadline), so a
+  hung host is `oxide_pins_unknown`, not `readiness_observation_failed`.
+  Every read uses `redirect: "error"`: a 3xx, even within an allowlisted
+  origin, is never followed and is `oxide_pins_unknown`.
 
 **Oxide journal identity is frozen.** The send journal's `identity_deployment`
 is `OXIDE_JOURNAL_DEPLOYMENT` (`dep-v6:3d8e29dc359023012a91d75538ed757dc9add937`,
 what 0.4.0-0.4.4 wrote), independent of the pinned `gitSha`. Before 0.4.5 a
 re-pin changed it and opened the existing journal disabled (`account_mismatch`
 -> `journal_unwritable`). No migration: 0.4.3, 0.4.4 and 0.4.5 open the same
-file.
+file. A re-pin that changes only PCR0 therefore no longer rotates the
+journal either: the journal records OXDAI sends from one account of one
+token, and enclave trust is checked before every seal, not by the journal. A
+new `l2Token` still rotates it (the identity binds the token), so that re-pin
+needs a journal decision.
 
 **Oxide journal schema 2.** Each row holds the operation's v2 terms
 (`sendMode: "oxide"`) and their v2 request fingerprint. A phase-1 (schema 1)

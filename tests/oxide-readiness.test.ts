@@ -1197,10 +1197,11 @@ describe("Oxide readiness", { timeout: 60_000 }, () => {
       };
       return new OxidePinChecker({ fetch, warn: () => {} });
     }
+    const current = (profile: Record<string, any>): Record<string, any> => profile["versions"][profile["current"]];
 
-    async function served(pins: OxidePinChecker) {
+    async function served(pins: OxidePinChecker, app_: { readinessTimeoutMs?: number; initialized?: () => boolean } = {}) {
       const { readiness } = await readinessSetup({ manifestPins: pins });
-      const app = createApp(new FakeAztecClient(), { apiKey: "ready-key", oxideReadiness: readiness });
+      const app = createApp(new FakeAztecClient(), { apiKey: "ready-key", oxideReadiness: readiness, ...app_ });
       await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
       const address = app.address();
       if (!address || typeof address === "string") throw new Error("server did not bind");
@@ -1283,16 +1284,85 @@ describe("Oxide readiness", { timeout: 60_000 }, () => {
     });
 
     it.each([
-      ["oxide.portal", (version: Record<string, any>) => (version["oxide"]["portal"] = "0x" + "11".repeat(20))],
-      ["a manifestUrl off the allowlist", (version: Record<string, any>) => (version["oxide"]["manifestUrl"] = "https://evil.example/releases.json")],
-    ])("a profile %s move is refused (503, structural)", async (_field, mutate) => {
+      ["oxide.portal", (p: Record<string, any>) => (current(p)["oxide"]["portal"] = "0x" + "11".repeat(20))],
+      ["DAI asset portal", (p: Record<string, any>) => (current(p)["assets"][0]["portal"] = "0x" + "11".repeat(20))],
+      ["shared.l1ChainId", (p: Record<string, any>) => (p["shared"]["l1ChainId"] = 11155111)],
+      ["shared.rollupVersion", (p: Record<string, any>) => (p["shared"]["rollupVersion"] = "1")],
+      ["a manifestUrl off the allowlist", (p: Record<string, any>) => (current(p)["oxide"]["manifestUrl"] = "https://evil.example/releases.json")],
+    ])("a profile %s move is refused (503, structural), gitSha drift or not", async (_field, mutate) => {
       vi.spyOn(console, "error").mockImplementation(() => {});
       const { status, body, admit } = await served(
-        checker((_manifest, profile) => mutate(profile["versions"][profile["current"]])),
+        checker((_manifest, profile) => {
+          current(profile)["oxide"]["expectedGitSha"] = OTHER_SHA;
+          mutate(profile);
+        }),
       );
       expect(status).toBe(503);
-      expect(body).toMatchObject({ ready: false, reasons: ["oxide_pin_mismatch"] });
+      expect(body).toMatchObject({ ready: false, reasons: ["oxide_pin_mismatch"], warnings: [] });
       expect(admit).toEqual({ kind: "refused", reason: "oxide_pin_mismatch", retryable: false });
+    });
+
+    // Provenance never blocks: a short, odd or missing sha is a warning.
+    it.each([
+      ["a short manifest gitSha", (m: Record<string, any>) => (m["deployments"][0]["gitSha"] = "a0e3acd4")],
+      ["a missing manifest gitSha", (m: Record<string, any>) => delete m["deployments"][0]["gitSha"]],
+      ["a missing profile expectedGitSha", (_m: Record<string, any>, p: Record<string, any>) => delete current(p)["oxide"]["expectedGitSha"]],
+      ["a short DAI asset expectedGitSha", (_m: Record<string, any>, p: Record<string, any>) => (current(p)["assets"][0]["expectedGitSha"] = "a0e3")],
+    ])("%s serves 200 with a warning and admits", async (_case, mutate) => {
+      const { status, body, admit } = await served(checker(mutate));
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ ready: true, reasons: [], warnings: ["oxide_gitsha_drift"] });
+      expect(body["oxide"]["pins"]["manifest"]["provenanceDrift"]).toHaveLength(1);
+      expect(admit).toEqual({ kind: "admitted" });
+    });
+
+    it("the manifestUrl in another case and with :443 is not drift", async () => {
+      const { status, body } = await served(
+        checker((_manifest, profile) => {
+          current(profile)["oxide"]["manifestUrl"] = "https://CDN.zk.money:443/manifest/v6/v6-prod/releases.json";
+        }),
+      );
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ ready: true, warnings: [] });
+    });
+
+    it("a hung zk.money host answers a structured 503 oxide_pins_unknown, not readiness_observation_failed", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      // The pin deadline (shortened here like the server's) is under the readiness deadline.
+      const hung = new OxidePinChecker({ fetch: () => new Promise<never>(() => {}), timeoutMs: 100, warn: () => {} });
+      const { status, body } = await served(hung, { readinessTimeoutMs: 2_000 });
+      expect(status).toBe(503);
+      expect(body).toMatchObject({ ready: false, reasons: ["oxide_pins_unknown"], warnings: [] });
+      expect(body["oxide"]["pins"]["manifest"]).toEqual({ state: "unknown", reason: "oxide_pins_unknown" });
+    });
+
+    it("the fallback 503 bodies carry warnings: [] in Oxide mode", async () => {
+      const { status, body } = await served(checker(() => {}), { initialized: () => false });
+      expect(status).toBe(503);
+      expect(body).toEqual({ ready: false, reasons: ["initializing"], warnings: [] });
+      const failing = { observe: () => Promise.reject(new Error("boom")) };
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const app = createApp(new FakeAztecClient(), { apiKey: "ready-key", oxideReadiness: failing as never });
+      await new Promise<void>((resolve) => app.listen(0, "127.0.0.1", resolve));
+      const address = app.address();
+      if (!address || typeof address === "string") throw new Error("server did not bind");
+      try {
+        const response = await fetch(`http://127.0.0.1:${address.port}/ready`, { headers: { authorization: "Bearer ready-key" } });
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({ ready: false, reasons: ["readiness_observation_failed"], warnings: [] });
+      } finally {
+        await new Promise<void>((resolve, reject) => app.close((error) => (error ? reject(error) : resolve())));
+      }
+      const noKey = createApp(new FakeAztecClient(), { oxideReadiness: failing as never });
+      await new Promise<void>((resolve) => noKey.listen(0, "127.0.0.1", resolve));
+      const noKeyAddress = noKey.address();
+      if (!noKeyAddress || typeof noKeyAddress === "string") throw new Error("server did not bind");
+      try {
+        const response = await fetch(`http://127.0.0.1:${noKeyAddress.port}/ready`);
+        expect(await response.json()).toEqual({ ready: false, reasons: ["api_key_unconfigured"], warnings: [] });
+      } finally {
+        await new Promise<void>((resolve, reject) => noKey.close((error) => (error ? reject(error) : resolve())));
+      }
     });
   });
 });

@@ -1,17 +1,25 @@
 import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { describe, expect, it } from "vitest";
 import {
   manifestMismatches,
   manifestProvenanceDrift,
+  manifestShaped,
+  profileShaped,
   manifestUrlAllowed,
   OXIDE_MANIFEST_ORIGINS,
   OxidePinChecker,
   OxidePinMismatch,
   OxidePinUnverified,
   OXIDE_V6_MAINNET,
+  PIN_CHECK_DEADLINE_MS,
   profileMismatches,
   profileProvenanceDrift,
+  PROVENANCE_VALUE_MAX,
+  reportableValue,
+  type OxidePins,
 } from "../src/oxide/pins.js";
+import { READINESS_TIMEOUT_MS } from "../src/server.js";
 
 /** The members these tests move; the fixtures are the files as published on 2026-12-20 (gitSha a0e3acd4, profile 0.34.0). */
 interface Manifest {
@@ -50,8 +58,8 @@ interface Profile {
     string,
     {
       gitSha: string;
-      oxide: { expectedGitSha: string; manifestUrl: string; portal: string };
-      assets: { symbol: string; portal: string; expectedGitSha: string }[];
+      oxide: { expectedGitSha?: string; manifestUrl: string; portal: string };
+      assets: { symbol: string; portal: string; expectedGitSha?: string }[];
     }
   >;
 }
@@ -168,6 +176,61 @@ describe("Oxide pins", () => {
     ]);
   });
 
+  // Provenance never blocks (review of #103): any gitSha / expectedGitSha
+  // value, including short, odd or missing, is shaped and reported as drift.
+  it.each([
+    ["short", "a0e3acd4"],
+    ["odd", "not-a-sha"],
+    ["missing", undefined],
+  ])("a %s manifest gitSha is shaped and drift", (_case, value) => {
+    const manifest = manifestFixture() as unknown as { deployments: Record<string, unknown>[] };
+    if (value === undefined) delete manifest.deployments[0]!["gitSha"];
+    else manifest.deployments[0]!["gitSha"] = value;
+    expect(manifestShaped(manifest)).toBe(true);
+    expect(manifestMismatches(manifest)).toEqual([]);
+    expect(manifestProvenanceDrift(manifest)).toEqual([
+      { source: "manifest", field: "gitSha", pinned: OXIDE_V6_MAINNET.gitSha, live: value ?? "(missing)" },
+    ]);
+  });
+
+  it("a missing or short profile expectedGitSha is shaped and drift", () => {
+    const profile = profileFixture();
+    delete cur(profile).oxide.expectedGitSha;
+    cur(profile).assets[0]!.expectedGitSha = "a0e3";
+    expect(profileShaped(profile)).toBe(true);
+    expect(profileMismatches(profile)).toEqual([]);
+    expect(profileProvenanceDrift(profile).map((d) => [d.field, d.live])).toEqual([
+      ["oxide.expectedGitSha", "(missing)"],
+      ["assets[DAI].expectedGitSha", "a0e3"],
+    ]);
+  });
+
+  it("compares manifestUrl normalized: host case and the default port are not drift", () => {
+    for (const url of [
+      "https://CDN.zk.money/manifest/v6/v6-prod/releases.json",
+      "https://cdn.zk.money:443/manifest/v6/v6-prod/releases.json",
+    ]) {
+      const profile = profileFixture();
+      cur(profile).oxide.manifestUrl = url;
+      expect(profileMismatches(profile)).toEqual([]);
+      expect(profileProvenanceDrift(profile)).toEqual([]);
+    }
+  });
+
+  it("reports provenance values bounded and without control characters", () => {
+    const long = `https://cdn.zk.money/manifest/${"a".repeat(1_000)}/releases.json`;
+    const profile = profileFixture();
+    cur(profile).oxide.manifestUrl = long;
+    const [drift] = profileProvenanceDrift(profile);
+    expect(drift!.live.length).toBe(PROVENANCE_VALUE_MAX);
+    expect(drift!.live.endsWith("\u2026")).toBe(true);
+    const manifest = manifestFixture();
+    d0(manifest).gitSha = "abc\n[oxide] forged line\u0007\u2028";
+    expect(manifestProvenanceDrift(manifest)[0]!.live).toBe("abc?[oxide] forged line??");
+    expect(reportableValue({ sha: 1 })).toBe('{"sha":1}');
+    expect(reportableValue("x".repeat(10_000))).toHaveLength(PROVENANCE_VALUE_MAX);
+  });
+
   it("ignores profile fields that move with every wallet release", () => {
     const profile = profileFixture();
     cur(profile).gitSha = "0".repeat(40);
@@ -269,6 +332,64 @@ describe("Oxide pins", () => {
         source: "manifest",
         fields: ["pcr0"],
       });
+    });
+
+    it("passes redirect: \"error\" on every read", async () => {
+      const inits: { redirect: string }[] = [];
+      const fetch = async (url: string, init: { signal: AbortSignal; redirect: "error" }) => {
+        inits.push(init);
+        const body = url === OXIDE_V6_MAINNET.profileUrl ? profileFixture() : manifestFixture();
+        return { ok: true, status: 200, json: async () => body };
+      };
+      await new OxidePinChecker({ fetch }).assertPinned();
+      expect(inits.map((i) => i.redirect)).toEqual(["error", "error"]);
+    });
+
+    it("a 3xx answered without following is unverified", async () => {
+      const { fetch } = served({ status: 302 });
+      await expect(new OxidePinChecker({ fetch }).assertPinned()).rejects.toThrow(/answered HTTP 302/);
+    });
+
+    it("the default fetch refuses a redirect without following it", async () => {
+      const hits: string[] = [];
+      const server = createServer((req, res) => {
+        hits.push(req.url ?? "");
+        if (req.url === "/profile") {
+          res.writeHead(302, { location: "/moved" }).end();
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(profileFixture()));
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("server did not bind");
+      try {
+        // Only the profile URL is overridable to plain http; the manifest
+        // location must be https on an allowlisted origin.
+        const pins = { ...OXIDE_V6_MAINNET, profileUrl: `http://127.0.0.1:${address.port}/profile` } as unknown as OxidePins;
+        await expect(new OxidePinChecker({ pins }).assertPinned()).rejects.toBeInstanceOf(OxidePinUnverified);
+        expect(hits).toEqual(["/profile"]);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+
+    it("both reads share one deadline, well under the readiness deadline", async () => {
+      expect(PIN_CHECK_DEADLINE_MS).toBeLessThanOrEqual(READINESS_TIMEOUT_MS / 2);
+      // Each read alone fits the deadline; the two together do not.
+      const fetch = async (url: string) => {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        const body = url === OXIDE_V6_MAINNET.profileUrl ? profileFixture() : manifestFixture();
+        return { ok: true, status: 200, json: async () => body };
+      };
+      const started = Date.now();
+      await expect(new OxidePinChecker({ fetch, timeoutMs: 200 }).assertPinned()).rejects.toThrow(/deadline of 200 ms/);
+      expect(Date.now() - started).toBeLessThan(1_000);
+    });
+
+    it("a fetch that hangs and ignores its signal still ends at the deadline", async () => {
+      const fetch = () => new Promise<never>(() => {});
+      await expect(new OxidePinChecker({ fetch, timeoutMs: 50 }).assertPinned()).rejects.toBeInstanceOf(OxidePinUnverified);
     });
 
     it("an unreadable file is unverified, not a mismatch", async () => {
