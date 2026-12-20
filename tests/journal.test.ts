@@ -364,6 +364,37 @@ describe("SettlementJournal", () => {
     expect(reopened.pendingRootUpdates()).toEqual([]);
   });
 
+  it("retires every undelivered RootUpdate but the newest row", () => {
+    const journal = openBoundJournal(tempJournalPath());
+    const enqueue = (block: number) =>
+      journal.enqueueRootUpdate({
+        id: `run:root:${block}`,
+        root: "0x" + "12".repeat(32),
+        rootBlock: String(block),
+        payload: { rootBlock: String(block) },
+        idempotencyKey: "0x" + block.toString(16).padStart(64, "0"),
+      });
+    for (const block of [7, 8, 9]) enqueue(block);
+    const generation = journal.meta().generation;
+
+    expect(journal.retireSupersededRootUpdates()).toBe(2);
+    expect(journal.pendingRootUpdates().map((entry) => entry.id)).toEqual(["run:root:9"]);
+    expect(journal.latestRootUpdate()?.id).toBe("run:root:9");
+    expect(journal.meta().generation).toBe(generation + 1);
+
+    // Nothing left to retire: no write, no generation bump.
+    expect(journal.retireSupersededRootUpdates()).toBe(0);
+    expect(journal.meta().generation).toBe(generation + 1);
+
+    // A delivered newest row supersedes every older undelivered one, and is kept.
+    enqueue(10);
+    journal.recordRootUpdateAttempt("run:root:10", { delivered: true });
+    expect(journal.retireSupersededRootUpdates()).toBe(1);
+    expect(journal.pendingRootUpdates()).toEqual([]);
+    expect(journal.latestRootUpdate()).toMatchObject({ id: "run:root:10" });
+    journal.close();
+  });
+
   it("migrates a v1 journal atomically without losing recovery state", () => {
     const path = tempJournalPath();
     const journal = openBoundJournal(path);

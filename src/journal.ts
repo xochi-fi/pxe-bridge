@@ -1319,6 +1319,30 @@ export class SettlementJournal {
     }));
   }
 
+  /**
+   * Deletes every undelivered RootUpdate except the newest row. The Worker
+   * keeps one RootUpdate per corridor and answers a superseded one with a
+   * no-op at best, so an older envelope has nothing left to deliver; retrying
+   * it only fills the relay with requests that can never take effect. The
+   * newest row is never deleted: `latestRootUpdate` is what decides whether a
+   * fresh record is due and whether a changed root must wait for a higher
+   * block. Returns how many rows were retired.
+   */
+  retireSupersededRootUpdates(): number {
+    let retired = 0;
+    this.write("retire superseded root updates", (db) => {
+      retired = db
+        .prepare(
+          `DELETE FROM root_update_outbox
+           WHERE delivered_at IS NULL
+             AND rowid < (SELECT MAX(rowid) FROM root_update_outbox)`,
+        )
+        .run().changes;
+      return retired === 0 ? false : undefined;
+    });
+    return retired;
+  }
+
   recordRootUpdateAttempt(id: string, result: { delivered: true } | { delivered: false; error: string }): void {
     this.write("record root update attempt", (db) => {
       const at = this.now();
