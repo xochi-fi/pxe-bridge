@@ -728,25 +728,26 @@ verify them with `verifyReadinessRecord`, `maxAgeSeconds: 7200` and
 spend/admin/allowlist custody value or RPC, admin, may-broadcast, attestation or
 RootUpdate relay bearer token.
 
-The SQLite journal schema stores the local allowlist snapshot identity and
-exact RootUpdate relay envelope. The payload is durable before HTTP send,
-retains one idempotency key across uncertain delivery, and retries after
-restart. Every tick delivers the pending envelopes, in order, even when the
-chain observation (bounded to 20 seconds) or the enqueue fails, and an attempt
-that cannot be recorded is resent under the same key. Only the configured
-URL's own `204` is durable acceptance; redirects are refused. A new signed
-record, from a fresh finalized observation and with a new idempotency key, is
-enqueued when the finalized root differs from the latest envelope's, when the
-corridor changed, when the latest record's `attestedAt` is 3,600 seconds old
-(half the consumers' 7,200-second maximum age, so an unchanged root never
-lapses), and once per process after restart. If the latest envelope already
-names the current root and is undelivered, that exact envelope and key is the
-restart push. The relay HTTP body is
-`{corridor_id,corridor_revision,record:<signed RootUpdate>}` and is configured
-separately by `PXE_BRIDGE_ATTESTATION_RELAY_URL` / `_TOKEN`; only HTTPS or
-loopback HTTP is accepted. Attestation audit output contains only method,
-outcome and typed reason—never recipient, descriptor/digest/signature, root
-association, witness/salt/index or L2 transaction data.
+**RootUpdate relay.** The journal stores the local allowlist snapshot identity
+and the exact relay envelope, durable before HTTP send, with one idempotency
+key across uncertain delivery. Every tick delivers the newest undelivered
+envelope, even when the chain observation (20 seconds) or the enqueue fails.
+Older undelivered envelopes are superseded (the Worker keeps one RootUpdate per
+corridor) and are retired from the journal, never re-sent (`retired` /
+`superseded`). A failed delivery of the newest one (transport error, or any
+status other than `204`, recorded as `relay status <n>`) is retried after
+30 seconds, doubling per consecutive failure up to 300 seconds; the backoff is
+in memory, so a restart sends at once. An envelope whose `attestedAt` is 7,200
+seconds old (the Worker's readiness max age) is never sent again
+(`retired` / `expired`, once); the next successful observation enqueues a fresh
+record that replaces it. Only the
+configured URL's own `204` is acceptance; redirects are refused. A new record
+is enqueued when the finalized root differs from the latest envelope's, when
+the corridor changed, when the latest `attestedAt` is 3,600 seconds old, and
+once per process after restart (an undelivered envelope for the current root
+is reused). Body: `{corridor_id,corridor_revision,record:<signed RootUpdate>}`
+to `PXE_BRIDGE_ATTESTATION_RELAY_URL` / `_TOKEN` (HTTPS or loopback HTTP).
+Audit output carries only method, outcome and typed reason.
 
 The Worker keeps one RootUpdate per corridor and replaces it only from a
 strictly higher `rootBlock`; a different root at an equal block is

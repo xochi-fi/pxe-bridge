@@ -16,9 +16,12 @@ import {
   AttestationProducer,
   RecipientDescriptorSchema,
   ROOT_UPDATE_REFRESH_SECONDS,
+  ROOT_UPDATE_RETRY_MAX_SECONDS,
   RootUpdateEnvelopeSchema,
   RootUpdatePublisher,
   readAttestationEnvironment,
+  rootUpdateRetryDelaySeconds,
+  type AttestationAuditEvent,
   type AttestationChainProbe,
   type AttestationObservation,
   type FinalizedAttestationObservation,
@@ -28,6 +31,7 @@ import {
   type ReadinessSigner,
 } from "../src/attestation-secret.js";
 import { openBoundJournal } from "./settlement-fixtures.js";
+import { FINALIZED_MAX_AGE_SECONDS } from "../src/readiness.js";
 
 import { createApp } from "../src/server.js";
 import { FakeAztecClient } from "./settlement-fixtures.js";
@@ -1049,7 +1053,7 @@ describe("attestation configuration and root outbox", () => {
     }
   });
 
-  it("records a returned root after a later different root despite an old pending entry", async () => {
+  it("records a returned root after a later different root and retires the superseded entries", async () => {
     const ctx = await setup([{ address: recipient, index: 137 }]);
     const relay = createServer((request, response) => {
       request.resume();
@@ -1091,18 +1095,11 @@ describe("attestation configuration and root outbox", () => {
       );
       await recovered.tick();
 
+      // A@7 and B@8 were never delivered and are superseded by A@9: retired,
+      // not retried. Only the newest envelope stays pending.
       const pending = ctx.journal.pendingRootUpdates();
-      expect(pending).toHaveLength(3);
-      const rootAUpdates = pending.filter((entry) => entry.root === rootA);
-      expect(rootAUpdates.map((entry) => entry.rootBlock).sort()).toEqual(["7", "9"]);
-      expect(pending).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ root: rootB, rootBlock: "8" }),
-        ]),
-      );
-      expect(ctx.journal.latestRootUpdate()?.id).toBe(
-        rootAUpdates.find((entry) => entry.rootBlock === "9")?.id,
-      );
+      expect(pending).toMatchObject([{ root: rootA, rootBlock: "9" }]);
+      expect(ctx.journal.latestRootUpdate()?.id).toBe(pending[0]?.id);
     } finally {
       await new Promise<void>((resolve, reject) =>
         relay.close((error) => (error ? reject(error) : resolve())),
@@ -1112,7 +1109,8 @@ describe("attestation configuration and root outbox", () => {
   });
 
   it("keeps 200 and 202 relay responses pending and retries the exact envelope", async () => {
-    const ctx = await setup([{ address: recipient, index: 137 }]);
+    let clock = NOW;
+    const ctx = await setup([{ address: recipient, index: 137 }], () => clock);
     const statuses = [200, 202, 204];
     const received: { key: string | undefined; body: unknown }[] = [];
     const relay = createServer((request, response) => {
@@ -1142,15 +1140,17 @@ describe("attestation configuration and root outbox", () => {
       );
       await publisher.tick();
       expect(ctx.journal.pendingRootUpdates()).toMatchObject([
-        { attempts: 1, lastError: "relay unavailable" },
+        { attempts: 1, lastError: "relay status 200" },
       ]);
 
+      clock += rootUpdateRetryDelaySeconds(1);
       await publisher.tick();
       expect(ctx.journal.pendingRootUpdates()).toMatchObject([
-        { attempts: 2, lastError: "relay unavailable" },
+        { attempts: 2, lastError: "relay status 202" },
       ]);
       expect(received[1]).toEqual(received[0]);
 
+      clock += rootUpdateRetryDelaySeconds(2);
       await publisher.tick();
       expect(ctx.journal.pendingRootUpdates()).toEqual([]);
       expect(received[2]).toEqual(received[0]);
@@ -1242,7 +1242,8 @@ describe("attestation configuration and root outbox", () => {
   });
 
   it("delivers durable envelopes when the chain observation fails", async () => {
-    const ctx = await setup([{ address: recipient, index: 137 }]);
+    let clock = NOW;
+    const ctx = await setup([{ address: recipient, index: 137 }], () => clock);
     let status = 503;
     const { received, relay } = recordingRelay(() => status);
     const { url, close } = await relay;
@@ -1256,6 +1257,7 @@ describe("attestation configuration and root outbox", () => {
 
       ctx.probe.observeAttestationChain = () => Promise.reject(new Error("node down"));
       status = 204;
+      clock += rootUpdateRetryDelaySeconds(1);
       await publisher.tick();
       expect(ctx.journal.pendingRootUpdates()).toEqual([]);
       expect(received).toHaveLength(2);
@@ -1264,6 +1266,113 @@ describe("attestation configuration and root outbox", () => {
       await close();
       ctx.journal.close();
     }
+  });
+
+  it("sends only the newest envelope and retires superseded ones instead of retrying them", async () => {
+    const ctx = await setup([{ address: recipient, index: 137 }]);
+    const audits: AttestationAuditEvent[] = [];
+    const { received, relay } = recordingRelay(() => 400);
+    const { url, close } = await relay;
+    try {
+      const publisher = new RootUpdatePublisher(
+        ctx.producer,
+        ctx.probe,
+        ctx.journal,
+        { url, token: "relay-token" },
+        (event) => audits.push(event),
+      );
+      await publisher.tick();
+      expect(received).toHaveLength(1);
+      expect(ctx.journal.pendingRootUpdates()).toMatchObject([
+        { rootBlock: "7", attempts: 1, lastError: "relay status 400" },
+      ]);
+      expect(audits).toContainEqual({
+        method: "RootUpdate",
+        outcome: "retry",
+        reason: "relay_rejected",
+      });
+
+      const changedRoot = known(descriptor.network, "0x" + "44".repeat(32));
+      if (changedRoot.state !== "known") throw new Error("unreachable");
+      changedRoot.value.finalized.blockNumber = "8";
+      ctx.probe.observation = changedRoot;
+      await publisher.tick();
+
+      // The refused block-7 envelope is retired, never re-sent; only the new
+      // root goes out (a fresh envelope is due at once, without backoff).
+      expect(received).toHaveLength(2);
+      expect(received[1]?.body).toMatchObject({
+        record: { root: "0x" + "44".repeat(32), rootBlock: "8" },
+      });
+      expect(ctx.journal.pendingRootUpdates()).toMatchObject([{ rootBlock: "8" }]);
+      expect(audits).toContainEqual({
+        method: "RootUpdate",
+        outcome: "retired",
+        reason: "superseded",
+      });
+    } finally {
+      await close();
+      ctx.journal.close();
+    }
+  });
+
+  it("backs off the current envelope and stops sending it at the readiness max age", async () => {
+    let clock = NOW;
+    const ctx = await setup([{ address: recipient, index: 137 }], () => clock);
+    const audits: AttestationAuditEvent[] = [];
+    const { received, relay } = recordingRelay(() => 503);
+    const { url, close } = await relay;
+    try {
+      const publisher = new RootUpdatePublisher(
+        ctx.producer,
+        ctx.probe,
+        ctx.journal,
+        { url, token: "relay-token" },
+        (event) => audits.push(event),
+      );
+      await publisher.tick();
+      expect(received).toHaveLength(1);
+
+      // Not due yet: same tick time.
+      await publisher.tick();
+      expect(received).toHaveLength(1);
+
+      clock += rootUpdateRetryDelaySeconds(1);
+      await publisher.tick();
+      expect(received).toHaveLength(2);
+
+      clock += rootUpdateRetryDelaySeconds(2) - 1;
+      await publisher.tick();
+      expect(received).toHaveLength(2);
+      clock += 1;
+      await publisher.tick();
+      expect(received).toHaveLength(3);
+      expect(received[2]).toEqual(received[0]);
+
+      // No fresh record can be signed (the node is down), and the held one
+      // reaches the max age the Worker enforces: it is never sent again.
+      ctx.probe.observeAttestationChain = () => Promise.reject(new Error("node down"));
+      clock = NOW + FINALIZED_MAX_AGE_SECONDS;
+      await publisher.tick();
+      await publisher.tick();
+      expect(received).toHaveLength(3);
+      expect(
+        audits.filter((event) => event.outcome === "retired" && event.reason === "expired"),
+      ).toHaveLength(1);
+      expect(ctx.journal.pendingRootUpdates()).toHaveLength(1);
+    } finally {
+      await close();
+      ctx.journal.close();
+    }
+  });
+
+  it("caps the retry delay", () => {
+    expect(rootUpdateRetryDelaySeconds(1)).toBe(30);
+    expect(rootUpdateRetryDelaySeconds(2)).toBe(60);
+    expect(rootUpdateRetryDelaySeconds(4)).toBe(240);
+    expect(rootUpdateRetryDelaySeconds(5)).toBe(ROOT_UPDATE_RETRY_MAX_SECONDS);
+    expect(rootUpdateRetryDelaySeconds(1_000)).toBe(ROOT_UPDATE_RETRY_MAX_SECONDS);
+    expect(ROOT_UPDATE_RETRY_MAX_SECONDS).toBeLessThan(FINALIZED_MAX_AGE_SECONDS);
   });
 
   it("does not count a redirected 204 as durable acceptance", async () => {
