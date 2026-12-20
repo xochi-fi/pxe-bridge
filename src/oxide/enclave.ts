@@ -3,7 +3,7 @@ import { Buffer32 } from "@aztec-labs/foundation/buffer";
 import { keccak256 } from "@aztec-labs/foundation/crypto/keccak";
 import { AztecAddress } from "@aztec-labs/stdlib/aztec-address";
 import { EthAddress } from "@aztec-labs/stdlib/block";
-import { createPublicClient, http, parseAbi, type Hex } from "viem";
+import { createPublicClient, http, keccak256 as keccak256Hex, parseAbi, type Hex } from "viem";
 import type { AttestationData } from "./vendor/oxide-lib/attestation/attestation_data.js";
 import { getPcr0, hashPcr0 } from "./vendor/oxide-lib/attestation/pcr0.js";
 import { verifyTeeAttestation } from "./vendor/oxide-lib/attestation/verify_tee_attestation.js";
@@ -102,6 +102,8 @@ export interface OxideL1Reader {
     rollupVersion: bigint;
     txAmountCap: bigint;
     frozen: boolean;
+    /** `extcodehash` of the portal: keccak256 of its runtime code, 0x-hex. */
+    codeHash: string;
   }>;
 }
 
@@ -153,14 +155,16 @@ export function viemL1Reader(rpcUrl: string, pins: OxidePins = OXIDE_V6_MAINNET)
       const read = <F extends "L2_TOKEN" | "TEE_REGISTRY" | "ROLLUP_VERSION" | "TX_AMOUNT_CAP" | "$frozen">(
         functionName: F,
       ) => client.readContract({ address: portal, abi: PORTAL_ABI, functionName });
-      const [l2Token, teeRegistry, rollupVersion, txAmountCap, frozen] = await Promise.all([
+      const [l2Token, teeRegistry, rollupVersion, txAmountCap, frozen, code] = await Promise.all([
         read("L2_TOKEN"),
         read("TEE_REGISTRY"),
         read("ROLLUP_VERSION"),
         read("TX_AMOUNT_CAP"),
         read("$frozen"),
+        client.getCode({ address: portal }),
       ]);
-      return { l2Token, teeRegistry, rollupVersion, txAmountCap, frozen };
+      // EXTCODEHASH: keccak of the runtime code (empty code hashes "0x").
+      return { l2Token, teeRegistry, rollupVersion, txAmountCap, frozen, codeHash: keccak256Hex(code ?? "0x") };
     },
   };
 }
@@ -170,8 +174,8 @@ const eqHex = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 /**
  * Refuses unless L1 still holds the pinned deployment: the chain, the
  * registry's PCR0 hash, the registry's trust anchor (which must be the AWS root
- * this module verifies against), and the portal's token, registry, rollup
- * version and per-tx cap. A frozen portal is refused too: its notes can only be
+ * this module verifies against), and the portal's code hash, token, registry,
+ * rollup version and per-tx cap. A frozen portal is refused too: its notes can only be
  * refunded on L1, so a payout there pays nobody.
  */
 export async function assertL1Pinned(reader: OxideL1Reader, pins: OxidePins = OXIDE_V6_MAINNET): Promise<void> {
@@ -191,6 +195,7 @@ export async function assertL1Pinned(reader: OxideL1Reader, pins: OxidePins = OX
   if (!eqHex(portal.teeRegistry, pins.teeRegistry)) off.push("OxidePortal.TEE_REGISTRY");
   if (portal.rollupVersion !== pins.rollupVersion) off.push("OxidePortal.ROLLUP_VERSION");
   if (portal.txAmountCap !== pins.bridge.l2TokenImmutables.maxNoteAmount) off.push("OxidePortal.TX_AMOUNT_CAP");
+  if (!eqHex(portal.codeHash, pins.bridge.portalCodeHash)) off.push("OxidePortal.codehash");
   if (off.length > 0) throw new EnclaveTrustRefused("l1_not_pinned", off.join(", "));
   if (portal.frozen) throw new EnclaveTrustRefused("portal_frozen", `portal ${pins.bridge.portal} is frozen`);
 }

@@ -251,7 +251,7 @@ describe("OxideSender", () => {
     const { sender, backend } = boot(tempJournalPath(), node, { gate, preflight });
     expect(observed(await sender.send(request())).observation).toMatchObject({ state: "prepared" });
     gate.state.decision = "allow";
-    refusal = new OxidePinMismatch("manifest", ["gitSha"]);
+    refusal = new OxidePinMismatch("manifest", ["pcr0"]);
     expect(observed(await sender.send(request())).observation).toEqual({
       state: "not_submitted",
       reason: "oxide_pin_mismatch",
@@ -405,7 +405,7 @@ describe("OxideSender", () => {
     // process clears it; the operation is not_submitted for good so the order
     // can be refunded instead of polled until its deadline.
     for (const [error, reason, retryable] of [
-      [new OxidePinMismatch("manifest", ["gitSha"]), "oxide_pin_mismatch", false],
+      [new OxidePinMismatch("manifest", ["pcr0"]), "oxide_pin_mismatch", false],
       [new OxidePinMismatch("profile", ["oxide.expectedGitSha"]), "oxide_pin_mismatch", false],
       [new EnclaveTrustRefused("pcr0_not_pinned", "image"), "enclave_refused:pcr0_not_pinned", false],
       [new EnclaveTrustRefused("pcr0_hash_mismatch", "registry"), "enclave_refused:pcr0_hash_mismatch", false],
