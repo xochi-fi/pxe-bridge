@@ -370,8 +370,14 @@ export function readAttestationEnvironment(
 
 export interface AttestationAuditEvent {
   method: AttestationMethod | "RootUpdate";
-  outcome: "signed" | "refused" | "delivered" | "retry";
-  reason?: AttestationRefusalReason | "relay_unavailable" | "finalized_tip_not_advanced";
+  outcome: "signed" | "refused" | "delivered" | "retry" | "retired";
+  reason?:
+    | AttestationRefusalReason
+    | "relay_unavailable"
+    | "relay_rejected"
+    | "finalized_tip_not_advanced"
+    | "superseded"
+    | "expired";
 }
 
 export interface AttestationProducerOptions {
@@ -719,6 +725,19 @@ function assertRelayUrl(raw: string): string {
 export const ROOT_UPDATE_REFRESH_SECONDS = FINALIZED_MAX_AGE_SECONDS / 2;
 // Under the 30-second tick, so a stalled node read cannot hold the outbox.
 const ROOT_UPDATE_OBSERVATION_TIMEOUT_MS = 20_000;
+/**
+ * Retry delay after the Nth consecutive failed delivery of the current
+ * envelope: ROOT_UPDATE_RETRY_BASE_SECONDS * 2^(N-1), capped. The first retry
+ * is due on the next 30-second tick. Retries are bounded by the envelope's
+ * own life: once it reaches FINALIZED_MAX_AGE_SECONDS it is never sent again.
+ */
+export const ROOT_UPDATE_RETRY_BASE_SECONDS = 30;
+export const ROOT_UPDATE_RETRY_MAX_SECONDS = 300;
+
+export function rootUpdateRetryDelaySeconds(failures: number): number {
+  const exponent = Math.min(Math.max(failures, 1) - 1, 16);
+  return Math.min(ROOT_UPDATE_RETRY_BASE_SECONDS * 2 ** exponent, ROOT_UPDATE_RETRY_MAX_SECONDS);
+}
 
 export class RootUpdatePublisher {
   private readonly relayUrl: string;
@@ -727,6 +746,10 @@ export class RootUpdatePublisher {
   private timer: ReturnType<typeof setInterval> | undefined;
   private active = false;
   private emittedThisRun = false;
+  /** In-memory backoff for the current envelope; a restart pushes at once. */
+  private backoff: { id: string; failures: number; nextAt: number } | undefined;
+  /** The expired envelope already reported, so the audit fires once, not per tick. */
+  private reportedExpiredId: string | undefined;
 
   constructor(
     private readonly producer: AttestationProducer,
@@ -885,41 +908,100 @@ export class RootUpdatePublisher {
     return !this.emittedThisRun && latest.deliveredAt !== null;
   }
 
+  /**
+   * Delivers the newest undelivered envelope, and only that one. Every older
+   * undelivered envelope is superseded (the Worker keeps one RootUpdate per
+   * corridor, and an older record can only be acknowledged as a no-op or, once
+   * past the readiness max age, refused), so it is retired instead of retried.
+   * The newest one is retried with capped exponential backoff until it is
+   * delivered, superseded by a fresher record, or reaches the max age.
+   */
   private async deliverPending(): Promise<void> {
-    for (const entry of this.journal.pendingRootUpdates()) {
-      let delivered = false;
-      try {
-        const response = await this.fetchImpl(this.relayUrl, {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${this.relay.token}`,
-            "content-type": "application/json",
-            "idempotency-key": entry.idempotencyKey,
-          },
-          body: JSON.stringify(RootUpdateEnvelopeSchema.parse(entry.payload)),
-          // Only the configured endpoint's own 204 is durable acceptance.
-          redirect: "error",
-          signal: AbortSignal.timeout(ROOT_UPDATE_RELAY_TIMEOUT_MS),
-        });
-        delivered = response.status === 204;
-        await response.body?.cancel();
-      } catch {
-        // Undelivered; retried with the same envelope and key next tick.
+    this.retireSuperseded();
+    const latest = this.journal.latestRootUpdate();
+    if (latest === undefined || latest.deliveredAt !== null) {
+      this.backoff = undefined;
+      return;
+    }
+    const entry = this.journal.pendingRootUpdates().find((pending) => pending.id === latest.id);
+    if (entry === undefined) return;
+    const envelope = RootUpdateEnvelopeSchema.safeParse(entry.payload);
+    const now = this.producer.now();
+    if (!envelope.success || now - envelope.data.record.attestedAt >= FINALIZED_MAX_AGE_SECONDS) {
+      // A fresher record supersedes it once the chain can be observed again
+      // (`needsFreshRecord`); until then there is nothing worth sending.
+      if (this.reportedExpiredId !== entry.id) {
+        this.reportedExpiredId = entry.id;
+        this.audit?.({ method: "RootUpdate", outcome: "retired", reason: "expired" });
       }
-      this.audit?.(
+      return;
+    }
+    if (this.backoff?.id === entry.id && now < this.backoff.nextAt) return;
+
+    let status: number | undefined;
+    try {
+      const response = await this.fetchImpl(this.relayUrl, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${this.relay.token}`,
+          "content-type": "application/json",
+          "idempotency-key": entry.idempotencyKey,
+        },
+        body: JSON.stringify(envelope.data),
+        // Only the configured endpoint's own 204 is durable acceptance.
+        redirect: "error",
+        signal: AbortSignal.timeout(ROOT_UPDATE_RELAY_TIMEOUT_MS),
+      });
+      status = response.status;
+      await response.body?.cancel();
+    } catch {
+      // Undelivered; retried with the same envelope and key after the backoff.
+    }
+    const delivered = status === 204;
+    if (delivered) {
+      this.backoff = undefined;
+      this.audit?.({ method: "RootUpdate", outcome: "delivered" });
+    } else {
+      const failures = this.backoff?.id === entry.id ? this.backoff.failures + 1 : 1;
+      this.backoff = {
+        id: entry.id,
+        failures,
+        nextAt: now + rootUpdateRetryDelaySeconds(failures),
+      };
+      this.audit?.({
+        method: "RootUpdate",
+        outcome: "retry",
+        reason: status === undefined ? "relay_unavailable" : "relay_rejected",
+      });
+    }
+    try {
+      this.journal.recordRootUpdateAttempt(
+        entry.id,
         delivered
-          ? { method: "RootUpdate", outcome: "delivered" }
-          : { method: "RootUpdate", outcome: "retry", reason: "relay_unavailable" },
+          ? { delivered: true }
+          : {
+              delivered: false,
+              error: status === undefined ? "relay unavailable" : `relay status ${status}`,
+            },
       );
-      try {
-        this.journal.recordRootUpdateAttempt(
-          entry.id,
-          delivered ? { delivered: true } : { delivered: false, error: "relay unavailable" },
-        );
-      } catch (cause) {
-        // An unrecorded delivery is resent under the same idempotency key.
-        console.error(`[attestation] Recording RootUpdate attempt ${entry.id} failed:`, cause);
-      }
+    } catch (cause) {
+      // An unrecorded delivery is resent under the same idempotency key.
+      console.error(`[attestation] Recording RootUpdate attempt ${entry.id} failed:`, cause);
+    }
+  }
+
+  private retireSuperseded(): void {
+    let retired = 0;
+    try {
+      retired = this.journal.retireSupersededRootUpdates();
+    } catch (cause) {
+      // Delivery still sends only the newest envelope; the rows are retired
+      // on a later tick once the journal accepts writes.
+      console.error("[attestation] Retiring superseded RootUpdates failed:", cause);
+      return;
+    }
+    for (let i = 0; i < retired; i += 1) {
+      this.audit?.({ method: "RootUpdate", outcome: "retired", reason: "superseded" });
     }
   }
 }

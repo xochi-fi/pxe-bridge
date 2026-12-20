@@ -531,8 +531,17 @@ and `maxFutureSkewSeconds: 300`.
 
 **RootUpdate relay.** The journal stores the local allowlist snapshot identity
 and the exact relay envelope, durable before HTTP send, with one idempotency
-key across uncertain delivery. Every tick delivers pending envelopes in order,
-even when the chain observation (20 seconds) or the enqueue fails. Only the
+key across uncertain delivery. Every tick delivers the newest undelivered
+envelope, even when the chain observation (20 seconds) or the enqueue fails.
+Older undelivered envelopes are superseded (the Worker keeps one RootUpdate per
+corridor) and are retired from the journal, never re-sent (`retired` /
+`superseded`). A failed delivery of the newest one (transport error, or any
+status other than `204`, recorded as `relay status <n>`) is retried after
+30 seconds, doubling per consecutive failure up to 300 seconds; the backoff is
+in memory, so a restart sends at once. An envelope whose `attestedAt` is 7,200
+seconds old (the Worker's readiness max age) is never sent again
+(`retired` / `expired`, once); the next successful observation enqueues a fresh
+record that replaces it. Only the
 configured URL's own `204` is acceptance; redirects are refused. A new record
 is enqueued when the finalized root differs from the latest envelope's, when
 the corridor changed, when the latest `attestedAt` is 3,600 seconds old, and
